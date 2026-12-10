@@ -1,0 +1,7 @@
+Name: Ghoti.io HTTP Client(BRANCH)
+Description: An HTTP client over the http codec and net
+Version: (VERSION)
+URL: https://github.com/Ghoti-io/http-client
+Libs: -L(PC_LIB_DIR) -l(SUITE)-(PROJECT)(BRANCH)
+CFlags: -I(PC_INCLUDE_DIR)
+Requires: (REQUIRES)
