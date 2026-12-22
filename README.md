@@ -20,18 +20,16 @@ What the library is for, as planned:
 
 - **Protocols.** The ones the suite's consumers need: HTTP/1.1, HTTP/2 and
   WebSocket, and HTTP/3 once a QUIC library exists.
-- **The revocation fetcher.** `http-server` carries a fetcher for OCSP
-  responses and CRLs: one plain-HTTP GET or POST with a bounded body and a
-  deadline, no proxy, no pool and no TLS, so that it never needs a revocation
-  check of its own. Its first stage takes that fetcher over, and `http-server`
-  then depends on this library for it.
+- **Revocation of a server's certificate.** The evidence is fetched by
+  [certificate-fetch](https://github.com/Ghoti-io/certificate-fetch), which
+  `http-server` is to use as well. Neither runtime depends on the other.
 - **Proxies and pooling.** SOCKS5 and HTTP CONNECT proxies and connection
   pooling come through `net`, which is planned to grow them with the first
   client that needs them.
 
-Its detailed design is not written yet. The first decision it records is
-whether the protocol engines move here from `http-server` or into a library
-both share.
+Its protocol engines are its own. What it shares with `http-server` is the
+codec, `http`: the server's engines are written for the server's role throughout,
+and sharing them would make their insides public.
 
 A URL-driven front end that dispatches by scheme to several clients waits until
 several clients exist.
@@ -67,6 +65,7 @@ commit that first does:
 - `tls`, for TLS on the connections it opens.
 - `net`, for dialing, connections and deadlines.
 - `http`, for the HTTP codecs.
+- `certificate-fetch`, for the evidence that a server's certificate is revoked.
 
 pkg-config is the only way the library finds another; a dependency it cannot
 find is a hard error naming the fix.
