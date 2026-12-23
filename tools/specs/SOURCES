@@ -1,10 +1,23 @@
 # Where each text in SHA256SUMS comes from: its path under .specs/, a tab,
 # and the URL fetched. Only texts that never change at their URL are listed.
 other/tr46-35.html	https://www.unicode.org/reports/tr46/tr46-35.html
+rfc/rfc10008.txt	https://www.rfc-editor.org/rfc/rfc10008.txt
+rfc/rfc10095.txt	https://www.rfc-editor.org/rfc/rfc10095.txt
 rfc/rfc1035.txt	https://www.rfc-editor.org/rfc/rfc1035.txt
+rfc/rfc1952.txt	https://www.rfc-editor.org/rfc/rfc1952.txt
 rfc/rfc3986.txt	https://www.rfc-editor.org/rfc/rfc3986.txt
+rfc/rfc6066.txt	https://www.rfc-editor.org/rfc/rfc6066.txt
+rfc/rfc6750.txt	https://www.rfc-editor.org/rfc/rfc6750.txt
 rfc/rfc6761.txt	https://www.rfc-editor.org/rfc/rfc6761.txt
+rfc/rfc7541.txt	https://www.rfc-editor.org/rfc/rfc7541.txt
+rfc/rfc7616.txt	https://www.rfc-editor.org/rfc/rfc7616.txt
+rfc/rfc7617.txt	https://www.rfc-editor.org/rfc/rfc7617.txt
+rfc/rfc7932.txt	https://www.rfc-editor.org/rfc/rfc7932.txt
+rfc/rfc8187.txt	https://www.rfc-editor.org/rfc/rfc8187.txt
+rfc/rfc8878.txt	https://www.rfc-editor.org/rfc/rfc8878.txt
 rfc/rfc9110.txt	https://www.rfc-editor.org/rfc/rfc9110.txt
 rfc/rfc9112.txt	https://www.rfc-editor.org/rfc/rfc9112.txt
 rfc/rfc9113.txt	https://www.rfc-editor.org/rfc/rfc9113.txt
+rfc/rfc9530.txt	https://www.rfc-editor.org/rfc/rfc9530.txt
+rfc/rfc9659.txt	https://www.rfc-editor.org/rfc/rfc9659.txt
 rfc/rfc9846.txt	https://www.rfc-editor.org/rfc/rfc9846.txt

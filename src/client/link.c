@@ -328,6 +328,12 @@ void ghcli_link_leave(GHCLI_Link * l) {
 
 // ---- What requests do --------------------------------------------------------------------------
 
+void ghcli_link_decline(GHCLI_Link * l) {
+  ref(l);
+  l->room -= l->room > 0;
+  ghcli_link_done(l);
+}
+
 GHCLI_Result ghcli_link_begin(GHCLI_Link * l, GHCLI_EngineStream * stream,
     const GHCLI_EngineHandler * handler, void * user, const GHCLI_EngineRequest * ask) {
   ref(l);
@@ -568,7 +574,7 @@ static void on_dialed(void * user, GNIO_Dial * dial, GNIO_Result result,
 }
 
 // RFC 6761 section 6.3: `localhost`, and any name under it, is this machine.
-static int is_localhost(const GHCLI_Url * u) {
+int ghcli_link_is_localhost(const GHCLI_Url * u) {
   static const char name[] = "localhost";
   const size_t n = sizeof name - 1;
   size_t len = u->host_len;
@@ -585,7 +591,7 @@ static int is_localhost(const GHCLI_Url * u) {
 static GNIO_Result dial_url(GHCLI_Link * l, const GNIO_DialOptions * o) {
   const GHCLI_Url * u = l->url;
   GNIO_Dialer * dialer = l->client->dialer;
-  if (is_localhost(u)) {
+  if (ghcli_link_is_localhost(u)) {
     static const uint8_t v6[16] = {[15] = 1};
     static const uint8_t v4[4] = {127, 0, 0, 1};
     GCU_Socket_Address both[2];
@@ -610,7 +616,7 @@ static GNIO_Result dial_url(GHCLI_Link * l, const GNIO_DialOptions * o) {
 size_t ghcli_link_tls(
     const GHCLI_Client * c, const GHCLI_Route * route, GNIO_DialOptions * o) {
   const GHCLI_Url * u = route->url;
-  const size_t number = ghcli_tls_choose(c->tls, u, route->protocol);
+  const size_t number = ghcli_tls_choose(c->tls, route->anonymous ? NULL : u, route->protocol);
   o->tls = ghcli_tls_endpoint(c->tls, number);
   // Given even where a name is dialed: `localhost` is dialed by its addresses.
   o->tls_host = u->host;
@@ -672,7 +678,7 @@ GNIO_Result ghcli_link_open(GHCLI_Client * c, GCU_Loop * loop,
   GNIO_TlsSession * session = NULL;
   if (l->url->scheme == GHCLI_SCHEME_HTTPS) {
     // The link's own copy of the URL, which stays while it dials.
-    const GHCLI_Route its = {l->url, route->rule, route->protocol};
+    const GHCLI_Route its = {l->url, route->rule, route->protocol, route->anonymous};
     l->tls_number = ghcli_link_tls(c, &its, &o);
     GHCLI_Sessions * all = ghcli_tls_sessions(c->tls);
     if (all != NULL) {

@@ -34,6 +34,7 @@
 #include <ghoti.io/http-client/allocator.h>
 #include <ghoti.io/http-client/core.h>
 #include <ghoti.io/http-client/limits.h>
+#include <ghoti.io/http-client/redirect.h>
 #include <ghoti.io/http-client/request.h>
 #include <ghoti.io/http-client/retry.h>
 #include <ghoti.io/http-client/tls.h>
@@ -53,7 +54,7 @@ extern "C" {
  *
  * Called on the request's loop, from several loops at once, before the host is looked
  * up. It sees the host's text and cannot judge where a name leads: that is what
- * ::GHCLI_ClientConfig.address_rule is for.
+ * ::GHCLI_ClientConfig.address_rule is for. It is asked again for each redirect.
  *
  * @return Nonzero to go on; 0 ends the request with ::GHCLI_CAUSE_POLICY.
  */
@@ -85,8 +86,16 @@ typedef struct GHCLI_ClientConfig {
   /** When a request is sent again because of its response's status; never, by default
    *  (retry.h). */
   GHCLI_RetryPolicy retry;
+  /** Which redirects are followed, for requests that do not say (redirect.h). */
+  GHCLI_RedirectPolicy redirect;
   /** Which version of HTTP requests go in that do not say. */
   GHCLI_Protocol protocol;
+  /** Who asks, where servers want to know; NULL for nobody (auth.h). */
+  GHCLI_Credentials * credentials;
+  /** The `http:` origins that secrets may go to all the same, as URLs: anyone on the way
+   *  can read them (RFC 10095 section 3.3). Copied. */
+  const char * const * cleartext_origins;
+  size_t cleartext_origin_count; ///< How many.
   GHCLI_TlsSettings tls; ///< How `https:` origins are trusted (tls.h).
 } GHCLI_ClientConfig;
 
@@ -99,8 +108,8 @@ GHCLI_API void ghcli_client_config_default(GHCLI_ClientConfig * config);
  * @param config The settings; NULL for the defaults.
  * @param out_client Receives the client; destroy it with ghcli_client_destroy().
  * @param out_problem Receives what was wrong with the settings, a static string: the
- *        field of ::GHCLI_Limits, ::GHCLI_Timeouts or ::GHCLI_RetryPolicy, or a sentence; NULL when that is
- *        not why. May be NULL.
+ *        field of ::GHCLI_Limits, ::GHCLI_Timeouts, ::GHCLI_RedirectPolicy or
+ *        ::GHCLI_RetryPolicy, or a sentence; NULL when that is not why. May be NULL.
  * @return ::GHCLI_OK; ::GHCLI_ERR_INVALID for settings that cannot be used;
  *         ::GHCLI_ERR_IO when the system's trusted roots are wanted and none could be
  *         read; ::GHCLI_ERR_OOM.

@@ -26,7 +26,8 @@
  *
  *     ask [--size N | --stream N] [--expect] [--sum] [--field NAME VALUE]
  *         [--ca FILE] [--cert FILE KEY] [--times N] [--at-once N] [--pause FROM TO]
- *         [--http1 | --http2] METHOD URL
+ *         [--http1 | --http2] [--user NAME PASSWORD] [--old-digest] [--ahead]
+ *         [--redirects N] [--as-sent] [--bytes TEXT] METHOD URL
  *
  * `--size` sends N octets of a declared length and `--stream` as many without one; both
  * are the text the servers have as a file. `--sum` adds a trailer, announced in a field. The
@@ -37,7 +38,10 @@
  * (`reused`), and the most times one was sent (`attempts`). `--pause` waits between them, from
  * FROM to TO milliseconds, a millisecond longer each time and then from FROM again.
  * `--at-once` makes N each time, and the pause is between the times. `--http1` and `--http2`
- * take no other version.
+ * take no other version. `--field` may be there several times. `--user` is who asks at the
+ * URL's origin, `--old-digest` allows MD5, and `--ahead` sends Basic unasked. `--redirects`
+ * follows no more than N, and `--as-sent` wants no coding. `text` is the content's first
+ * line, when that is short.
  */
 
 #include <ghoti.io/http-client/http-client.h>
@@ -52,6 +56,7 @@
 
 /** The most `--at-once` takes. */
 #define AT_ONCE_MAX 100
+#define FIELDS_MAX 8
 
 typedef struct Ask {
   uint64_t size;
@@ -66,6 +71,8 @@ typedef struct Ask {
   uint64_t hash;
   char server[80];
   char read[80];
+  char text[400];
+  int decoded;
   GHCLI_End end;
 } Ask;
 
@@ -97,12 +104,16 @@ static void on_head(void * user, GHCLI_Request * r, const GHCLI_Head * head) {
   a->status = head->status;
   a->version = head->major;
   a->stopped = head->content_stopped;
+  a->decoded = head->decoded;
   copy_field(head->fields, "server", a->server, sizeof a->server);
 }
 
 static void on_content(
     void * user, GHCLI_Request * r, const uint8_t * data, size_t len) {
   Ask * a = user;
+  for (size_t i = 0; i < len && a->bytes + i + 1 < sizeof a->text; i++) {
+    a->text[a->bytes + i] = (char)data[i];
+  }
   a->bytes += len;
   for (size_t i = 0; i < len; i++) {
     a->hash = (a->hash ^ data[i]) * UINT64_C(0x100000001b3);
@@ -205,7 +216,12 @@ int main(int argc, char ** argv) {
   a.hash = UINT64_C(0xcbf29ce484222325);
   GHCLI_RequestOptions o;
   memset(&o, 0, sizeof o);
-  GHCLI_Field field = {NULL, 0, NULL, 0, 0};
+  GHCLI_Field fields[FIELDS_MAX];
+  GHCLI_Credential who;
+  memset(&who, 0, sizeof who);
+  GHCLI_RedirectPolicy redirect;
+  ghcli_redirect_policy_default(&redirect);
+  o.redirect = &redirect;
   const char * ca = NULL;
   const char * cert = NULL;
   const char * key = NULL;
@@ -235,12 +251,27 @@ int main(int argc, char ** argv) {
     } else if (strcmp(argv[i], "--cert") == 0 && i + 2 < argc) {
       cert = argv[++i];
       key = argv[++i];
-    } else if (strcmp(argv[i], "--field") == 0 && i + 2 < argc) {
-      field = (GHCLI_Field){
+    } else if (strcmp(argv[i], "--field") == 0 && i + 2 < argc &&
+        o.field_count < FIELDS_MAX) {
+      fields[o.field_count++] = (GHCLI_Field){
           argv[i + 1], strlen(argv[i + 1]), argv[i + 2], strlen(argv[i + 2]), 0};
-      o.fields = &field;
-      o.field_count = 1;
+      o.fields = fields;
       i += 2;
+    } else if (strcmp(argv[i], "--user") == 0 && i + 2 < argc) {
+      who.username = argv[++i];
+      who.password = argv[++i];
+    } else if (strcmp(argv[i], "--old-digest") == 0) {
+      who.allow_old_digest = 1;
+    } else if (strcmp(argv[i], "--ahead") == 0) {
+      who.ahead = 1;
+    } else if (strcmp(argv[i], "--redirects") == 0 && i + 1 < argc) {
+      redirect.count = (uint32_t)atoi(argv[++i]);
+    } else if (strcmp(argv[i], "--bytes") == 0 && i + 1 < argc) {
+      o.content_kind = GHCLI_CONTENT_BYTES;
+      o.content = argv[++i];
+      o.content_length = strlen(argv[i]);
+    } else if (strcmp(argv[i], "--as-sent") == 0) {
+      o.as_sent = 1;
     } else if ((strcmp(argv[i], "--size") == 0 || strcmp(argv[i], "--stream") == 0) &&
         i + 1 < argc) {
       o.content_kind = strcmp(argv[i], "--size") == 0 ? GHCLI_CONTENT_LENGTH
@@ -256,8 +287,8 @@ int main(int argc, char ** argv) {
   }
   if (a.sum && o.field_count == 0) {
     // Go hands a handler only the trailers that were announced (RFC 9110 section 6.6.2).
-    field = (GHCLI_Field){"Trailer", 7, "X-Sum", 5, 0};
-    o.fields = &field;
+    fields[0] = (GHCLI_Field){"Trailer", 7, "X-Sum", 5, 0};
+    o.fields = fields;
     o.field_count = 1;
   }
   GHCLI_Url * url = NULL;
@@ -278,7 +309,12 @@ int main(int argc, char ** argv) {
       ghcli_url_parse(argv[i + 1], strlen(argv[i + 1]), NULL, &url);
   o.url = url;
   const char * problem = NULL;
-  if (r != GHCLI_OK || !set_tls(&config.tls, url, ca, cert, key) ||
+  who.origin = url;
+  if (r != GHCLI_OK ||
+      (who.username != NULL &&
+          (ghcli_credentials_create(NULL, &config.credentials) != GHCLI_OK ||
+              ghcli_credentials_add(config.credentials, &who) != GHCLI_OK)) ||
+      !set_tls(&config.tls, url, ca, cert, key) ||
       gcu_loop_create(&loop, NULL) != GCU_LOOP_OK ||
       (r = ghcli_client_create(&config, &client, &problem)) != GHCLI_OK) {
     fprintf(stderr, "ask: %s\n", problem != NULL ? problem : ghcli_result_string(r));
@@ -331,14 +367,18 @@ int main(int argc, char ** argv) {
   }
   (void)gcu_loop_destroy(loop);
   ghcli_url_free(url);
+  ghcli_credentials_release(config.credentials);
+  a.text[strcspn(a.text, "\n\t")] = '\0';
   printf("status=%d\tversion=%u\tcause=%s\tphase=%s\tprocessed=%d\tbytes=%" PRIu64
          "\thash=%016" PRIx64 "\tinterim=%d\tstopped=%d\tread=%s\tserver=%s"
          "\ttls=%04x\tresumed=%d\tshown=%d\tfailure=%d\talert=%u"
-         "\tsame=%d\treused=%d\tattempts=%d\n",
+         "\tsame=%d\treused=%d\tattempts=%d\tauth=%s"
+         "\tredirects=%u\tdecoded=%d\ttext=%s\n",
       a.status, a.version, ghcli_cause_string(a.end.cause), ghcli_phase_string(a.end.phase),
       (int)a.end.processed, a.bytes, a.hash, a.interim, a.stopped, a.read, a.server,
       (unsigned)a.end.tls.version, a.end.tls.resumed,
       a.end.tls.client_auth == GTLS_CLIENT_AUTH_AUTHENTICATED,
-      (int)a.end.tls.failure, a.end.tls.alert_received, same, reused, attempts);
+      (int)a.end.tls.failure, a.end.tls.alert_received, same, reused, attempts,
+      ghcli_auth_scheme_string(a.end.auth), (unsigned)a.end.redirects, a.decoded, a.text);
   return 0;
 }

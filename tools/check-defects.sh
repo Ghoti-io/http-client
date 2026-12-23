@@ -1554,13 +1554,13 @@ plant h2-renegotiation-ignored src/client/link.c testClient_h2 \
 # The query is joined to the path by something else.
 plant client-query-mark-dropped src/client/request.c testClient \
   'Client.AGetIsSentAndItsResponseTold @ request-as-sent' \
-    '    (void)put(b, "?", 1);' \
-    '    (void)put(b, "&", 1);'
+    "    target[url->path_len] = '?';" \
+    "    target[url->path_len] = '/';"
 
 # A request that names its own User-Agent gets the client one as well.
 plant client-agent-twice src/client/request.c testClient \
   'Client.TheUserAgentIsReplacedOrLeftOut @ agent-once' \
-    '    own = own && !is_user_agent(&o->fields[i]);' \
+    '    own = own && !is_named(&o->fields[i], "user-agent");' \
     '    own = own && o->fields[i].name_len > 0;'
 
 # What was sent of the content is forgotten.
@@ -1573,10 +1573,10 @@ plant client-body-place-lost src/client/request.c testClient \
 plant client-content-consumed-itself src/client/request.c testClient \
   'Client.AServerIsMadeToWaitForContentNobodyConsumes @ content-bounded' \
     '    r->handler.on_content(r->user, r, data, len);
-' \
+  } else {' \
     '    r->handler.on_content(r->user, r, data, len);
     (void)ghcli_engine_consume(&r->stream, ghcli_now_ms(), len);
-'
+  } else {'
 
 # The end of the connection overtakes octets that wait for room.
 plant client-eof-overtakes-held src/client/link.c testClient \
@@ -1593,8 +1593,8 @@ plant client-room-inside src/client/request.c testClient \
 # localhost is looked up.
 plant client-localhost-looked-up src/client/link.c testClient \
   'ClientPlaces.LocalhostIsThisMachineWithoutALookup @ localhost-not-asked' \
-    '  if (is_localhost(u)) {' \
-    '  if (is_localhost(u) && u->port == 0) {'
+    '  if (ghcli_link_is_localhost(u)) {' \
+    '  if (ghcli_link_is_localhost(u) && u->port == 0) {'
 
 # A name that only ends in the letters is taken for this machine.
 plant client-localhost-any-suffix src/client/link.c testClient \
@@ -1802,9 +1802,9 @@ plant retry-policy-any-method src/client/retry.c testRetry \
 # A connection that died unseen fails the request.
 plant retry-never src/client/request.c testClient_pool \
   'ClientRetry.AGetWhoseKeptConnectionWasClosedIsSentOnANewOne @ stale-get' \
-    '    if (how == GHCLI_RETRY_STOP) {
+    '    } else if (how == GHCLI_RETRY_STOP) {
       finish(' \
-    '    if (how != GHCLI_RETRY_COUNT) {
+    '    } else if (how != GHCLI_RETRY_COUNT) {
       finish('
 
 # The word of the application that it is to be sent once is not kept.
@@ -2091,6 +2091,640 @@ plant client-identity-memory src/client/tls.c testClient_tls \
   'ClientTls.EveryAllocationMayFail @ tls-memory' \
     '    return r == GHCLI_ERR_OOM ? r : GHCLI_ERR_INVALID;' \
     '    return GHCLI_ERR_INVALID;'
+
+# ---- Content codings -------------------------------------------------------------
+
+plant decode-x-gzip-unknown src/decode/decode.c testDecode \
+  'Decode.WhichCodingsAFieldNames @ coding-x-gzip' \
+    'is(name, len, "gzip") || is(name, len, "x-gzip")' \
+    'is(name, len, "gzip")'
+
+plant decode-unknown-skipped src/decode/decode.c testDecode \
+  'Decode.WhichCodingsAFieldNames @ coding-unknown' \
+    '      } else {
+        return 0;
+' \
+    '      } else {
+        continue;
+'
+
+plant decode-third-left-out src/decode/decode.c testDecode \
+  'Decode.WhichCodingsAFieldNames @ coding-three' \
+    '      if (count == GHCLI_CODINGS_MAX) {
+        return 0;' \
+    '      if (count == GHCLI_CODINGS_MAX) {
+        return count;'
+
+plant decode-deflate-needs-zlib src/decode/decode.c testDecode \
+  'Decode.WhatOtherToolsMade @ decode-raw-deflate' \
+    '(s->in[0] & 0x0F) != 8' \
+    '(s->in[0] & 0x0F) > 99'
+
+plant decode-used-short src/decode/decode.c testDecode \
+  'Decode.InPiecesOfAnySize @ decode-used' \
+    '  d->untold += n;' \
+    '  d->untold += n - 1;'
+
+plant decode-first-coding-first src/decode/decode.c testDecode \
+  'Decode.TwoAreUndoneFromTheLast @ decode-order' \
+    'codings[codings_len - 1 - i]' \
+    'codings[i]'
+
+plant decode-one-member src/decode/decode.c testDecode \
+  'Decode.SeveralInARowAreOne @ decode-members' \
+    '        if (s->coding == GHCLI_CODING_GZIP &&' \
+    '        if (s->coding == GHCLI_CODING_BR &&'
+
+plant decode-one-frame src/decode/decode.c testDecode \
+  'Decode.SeveralInARowAreOne @ decode-frames' \
+    '"zstd.concat", 1' \
+    '"zstd.concat", 0'
+
+plant decode-cut-is-whole src/decode/decode.c testDecode \
+  'Decode.WhatIsCutShortOrGoesOnIsNotWhole @ decode-cut' \
+    'r = gcomp_decoder_finish(s->dec, &out);' \
+    'r = GCOMP_OK;'
+
+plant decode-trailing-dropped src/decode/decode.c testDecode \
+  'Decode.WhatIsCutShortOrGoesOnIsNotWhole @ decode-trailing' \
+    '        return GHCLI_DECODE_CORRUPT; // They come after its end.' \
+    '        use(d, i, s->in_len);
+        continue;'
+
+plant decode-empty-refused src/decode/decode.c testDecode \
+  'Decode.WhatIsCutShortOrGoesOnIsNotWhole @ decode-empty' \
+    '        s->done = 1; // No octets' \
+    '        return GHCLI_DECODE_CORRUPT; // No octets'
+
+plant decode-size-off-by-one src/decode/decode.c testDecode \
+  'Decode.NoMoreThanTheLimit @ decode-size' \
+    's->made > d->max_bytes' \
+    's->made - 1 > d->max_bytes'
+
+plant decode-ratio-of-little src/decode/decode.c testDecode \
+  'Decode.NoMoreThanTheRatioOnceItMatters @ ratio-small' \
+    's->made > GHCLI_RATIO_FROM &&' \
+    's->made > 0 &&'
+
+plant decode-ratio-unkept src/decode/decode.c testDecode \
+  'Decode.NoMoreThanTheRatioOnceItMatters @ ratio-kept' \
+    '      ? GHCLI_DECODE_RATIO
+' \
+    '      ? GHCLI_DECODE_DATA
+'
+
+plant decode-middle-uncounted src/decode/decode.c testDecode \
+  'Decode.WorkInTheMiddleIsCountedToo @ ratio-of-the-middle' \
+    '      return count(d, s, out.used);' \
+    '      return i + 1 == d->count ? count(d, s, out.used) : GHCLI_DECODE_DATA;'
+
+plant decode-any-window src/decode/decode.c testDecode \
+  'Decode.AZstdWindowIsAtMostEightMebibytes @ decode-window' \
+    '"limits.max_window_bytes", GHCLI_ZSTD_WINDOW_MAX' \
+    '"limits.max_window_bytes", 2 * GHCLI_ZSTD_WINDOW_MAX'
+
+plant decode-stage-leaked src/decode/decode.c testDecode \
+  'Decode.EveryAllocationMayFail @ decode-leak' \
+    '    gcomp_decoder_destroy(d->stages[i].dec);' \
+    '    gcomp_decoder_destroy(i > 0 ? d->stages[i].dec : NULL);'
+
+plant decoded-not src/client/request.c testClient_decode \
+  'ClientDecode.ContentComesDecoded @ decoded' \
+    '  if (count > 0) {
+    const GHCLI_Client' \
+    '  if (count > 1) {
+    const GHCLI_Client'
+
+plant decoded-unasked src/client/request.c testClient_decode \
+  'ClientDecode.ContentThatIsNotToBeDecodedComesAsItIs @ as-it-came' \
+    '  r->decode = decode;' \
+    '  r->decode = 1;'
+
+plant decoded-range-asks src/client/request.c testClient_decode \
+  'ClientDecode.ContentThatIsNotToBeDecodedComesAsItIs @ accept-encoding-unasked' \
+    '!is_named(&o->fields[i], "range")' \
+    '!is_named(&o->fields[i], "ranges")'
+
+plant decoded-head-too src/client/request.c testClient_decode \
+  'ClientDecode.AHeadHasNoContentToDecode @ decoded-head' \
+    '!r->decode || is_head ||' \
+    '!r->decode || (is_head && head->status == 0) ||'
+
+plant decoded-trailers-lost src/client/request.c testClient_decode \
+  'ClientDecode.TrailersComeAfterTheContent @ decoded-trailers' \
+    'if (r->trailers != NULL && r->handler' \
+    'if (r->trailers != NULL && r->redirects > 99 && r->handler'
+
+plant decoded-unread-unbounded src/client/request.c testClient_decode \
+  'ClientDecode.WhatIsNotReadIsNotDecoded @ decoded-held-back' \
+    'r->unread < most && !r->ended' \
+    'r->unread < 4 * most && !r->ended' \
+    'most - r->unread, &data' \
+    '4 * most - r->unread, &data'
+
+plant decoded-consume-anything src/client/request.c testClient_decode \
+  'ClientDecode.WhatIsNotReadIsNotDecoded @ decoded-consume-more' \
+    '    if (len > r->unread) {' \
+    '    if (len > r->unread + 1) {'
+
+plant decoded-ratio-misnamed src/client/request.c testClient_decode \
+  'ClientDecode.ContentThatIsNotWholeOrTooMuch @ decoded-failure' \
+    'GHCLI_CAUSE_LIMIT, "max_decoded_ratio"' \
+    'GHCLI_CAUSE_LIMIT, "max_content_bytes"'
+
+plant decoded-cut-is-content src/client/request.c testClient_decode \
+  'ClientDecode.AConnectionCutTellsWhatCame @ decoded-cut' \
+    '      if (end->result == GHCLI_OK) {
+        ghcli_decoder_end(r->decoder);
+      }' \
+    '      ghcli_decoder_end(r->decoder);'
+
+plant decoded-memory-is-content src/client/request.c testClient_decode \
+  'ClientDecode.EveryAllocationMayFail @ decoded-memory-told' \
+    '    case GHCLI_DECODE_MEMORY:
+      ghcli_request_fail(r, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);' \
+    '    case GHCLI_DECODE_MEMORY:
+      ghcli_request_fail(r, GHCLI_ERR_OOM, GHCLI_CAUSE_CONTENT, NULL);'
+
+plant decoded-trailers-leaked src/client/request.c testClient_decode \
+  'ClientDecode.EveryAllocationMayFail @ decoded-memory-leak' \
+    '  ghttp_headers_destroy(r->trailers);
+' \
+    ''
+
+# ---- Authentication ----------------------------------------------------------------
+
+plant auth-quoted-pair src/auth/challenge.c testAuth \
+  'Challenge.AFieldIsAListOfThem @ challenge-quoted' \
+    '    if (*r->at == '\''\\'\'') {
+      r->at++;' \
+    '    if (*r->at == '\''\\'\'' && r->at[1] == '\'' '\'') {
+      r->at++;'
+
+plant auth-param-is-a-scheme src/auth/challenge.c testAuth \
+  'Challenge.AFieldIsAListOfThem @ challenge-next' \
+    '  while (*p == '\'' '\'' || *p == '\''\t'\'') {
+    p++;
+  }
+  return *p == '\''='\'';' \
+    '  return *p == '\''='\'';'
+
+plant auth-token68-unread src/auth/challenge.c testAuth \
+  'Challenge.AFieldIsAListOfThem @ challenge-token68' \
+    '      c.token68 = token68(r);' \
+    '      c.token68 = NULL;'
+
+plant auth-broken-kept src/auth/challenge.c testAuth \
+  'Challenge.WhatIsBrokenIsLeftOut @ challenge-broken' \
+    '      out->count = count;
+' \
+    '      out->count = count + (out->count > count);
+'
+
+plant auth-param-twice src/auth/challenge.c testAuth \
+  'Challenge.WhatIsBrokenIsLeftOut @ challenge-twice' \
+    '    if (!twice) {' \
+    '    if (!twice || c.count > 0) {'
+
+plant auth-old-digest-untold src/auth/challenge.c testAuth \
+  'Challenge.WhatAnApplicationIsTold @ challenge-told' \
+    'terms.hash == GHCLI_DIGEST_MD5 || (!terms.auth && !terms.auth_int);' \
+    'terms.hash == GHCLI_DIGEST_MD5;'
+
+plant auth-session-key src/auth/digest.c testAuth \
+  'Digest.KnownAnswers @ digest-response' \
+    '    add_next(&h, f->nonce);
+    add_next(&h, f->cnonce);
+    end(&h, a1);' \
+    '    add_next(&h, f->nonce);
+    end(&h, a1);'
+
+plant auth-control-in-name src/auth/credentials.c testAuth \
+  'Credentials.WhatCanBeAdded @ credential-checked' \
+    '(unsigned char)*p < 0x20 || *p == 0x7F' \
+    '(unsigned char)*p < 0x20'
+
+plant auth-store-unbounded src/auth/credentials.c testAuth \
+  'Credentials.ThereAreOnlySoMany @ credentials-bounded' \
+    's->count == GHCLI_CREDENTIALS_MAX' \
+    's->count == GHCLI_CREDENTIALS_MAX + 1'
+
+plant auth-basic-not-composed src/auth/credentials.c testAuth \
+  'Credentials.Basic @ basic-composed' \
+    '  const int composed = s != NULL && s->utf8;' \
+    '  const int composed = s == NULL;'
+
+plant auth-basic-with-colon src/auth/credentials.c testAuth \
+  'Credentials.Basic @ basic-colon' \
+    '  return e->username != NULL && strchr(e->username, '\'':'\'') == NULL;' \
+    '  return e->username != NULL;'
+
+plant auth-basic-everywhere src/auth/credentials.c testAuth \
+  'Credentials.BasicIsSentUnaskedBelowWhereItWasAsked @ basic-place' \
+    'ask->url->path[len - 1] != '\''/'\''' \
+    'ask->url->path[len - 1] != '\''\0'\'''
+
+plant auth-any-scheme src/auth/credentials.c testAuth \
+  'Credentials.BasicIsSentUnaskedBelowWhereItWasAsked @ credential-scheme' \
+    'e->scheme == u->scheme && e->port == u->port' \
+    '(e->port == u->port || e->scheme != u->scheme)'
+
+plant auth-any-port src/auth/credentials.c testAuth \
+  'Credentials.BasicIsSentUnaskedBelowWhereItWasAsked @ credential-port' \
+    'e->scheme == u->scheme && e->port == u->port' \
+    'e->scheme == u->scheme'
+
+plant auth-refused-kept src/auth/credentials.c testAuth \
+  'Credentials.BasicIsSentUnaskedBelowWhereItWasAsked @ refused-not-again' \
+    '  Space ** at = space_of(s, answer->space);
+  if (at != NULL) {' \
+    '  Space ** at = space_of(s, answer->space);
+  if (at != NULL && answer->space == 0) {'
+
+plant auth-md5-unasked src/auth/credentials.c testAuth \
+  'Credentials.TheStrongestIsPicked @ strongest' \
+    '(old && !e->allow_old_digest)' \
+    '(old && !e->allow_old_digest && e->ahead)'
+
+plant auth-basic-before-bearer src/auth/credentials.c testAuth \
+  'Credentials.TheStrongestIsPicked @ strongest' \
+    'e->token != NULL ? 4' \
+    'e->token != NULL ? 1'
+
+plant auth-any-realm-first src/auth/credentials.c testAuth \
+  'Credentials.ForTheRealmTheyAreFor @ own-realm' \
+    '        return e;
+' \
+    '        any = any ? any : e;
+'
+
+plant auth-unescaped src/auth/credentials.c testAuth \
+  'Credentials.DigestIsWrittenAsServersReadIt @ digest-quoted' \
+    'if (*text == '\''"'\'' || *text == '\''\\'\'') {' \
+    'if (*text == '\''"'\'') {'
+
+plant auth-name-raw src/auth/credentials.c testAuth \
+  'Credentials.DigestIsWrittenAsServersReadIt @ digest-encoded-name' \
+    'is_ascii(p->username)' \
+    '(is_ascii(p->username) || s->nc > 0)'
+
+plant auth-userhash-ignored src/auth/credentials.c testAuth \
+  'Credentials.DigestIsWrittenAsServersReadIt @ digest-userhash' \
+    '  if (s->terms.userhash) {
+    add_quoted(' \
+    '  if (s->terms.userhash && s->nc == 0) {
+    add_quoted('
+
+plant auth-count-stands src/auth/credentials.c testAuth \
+  'Credentials.DigestCountsItsAnswers @ digest-count' \
+    '  a->nc = ++s->nc;' \
+    '  a->nc = s->nc = 1;'
+
+plant auth-cnonce-constant src/auth/credentials.c testAuth \
+  'Credentials.DigestCountsItsAnswers @ digest-cnonce' \
+    '  if (s->terms.session) {
+    memcpy' \
+    '  if (!s->terms.session || s->nc < 9) {
+    memcpy'
+
+plant auth-space-renumbered src/auth/credentials.c testAuth \
+  'Credentials.DigestCountsItsAnswers @ space-kept' \
+    '      made->id = p->id;' \
+    '      made->id = ++s->last_id;'
+
+plant auth-session-cnonce src/auth/credentials.c testAuth \
+  'Credentials.DigestCountsItsAnswers @ digest-session' \
+    '  if (s->terms.session) {
+    memcpy' \
+    '  if (s->terms.session && s->nc == 0) {
+    memcpy'
+
+plant auth-domain-ignored src/auth/credentials.c testAuth \
+  'Credentials.DigestGoesWhereItsDomainSays @ digest-domain' \
+    'if (domain == NULL || domain[' \
+    'if (domain == NULL || domain[0] != 1 || domain['
+
+plant auth-aged-anyway src/auth/credentials.c testAuth \
+  'Credentials.OnlyAnAgedNonceIsAnsweredTwice @ digest-aged' \
+    '(stale_only && !d.stale)' \
+    '(stale_only && !d.stale && !d.auth)'
+
+plant auth-basic-repeated src/auth/credentials.c testAuth \
+  'Credentials.OnlyAnAgedNonceIsAnsweredTwice @ basic-refused-once' \
+    'refused->credential == e->id && refused->scheme == *out_scheme' \
+    'refused->credential == 0 && refused->scheme == *out_scheme'
+
+plant auth-int-of-nothing src/auth/credentials.c testAuth \
+  'Credentials.IntegrityNeedsTheContent @ digest-int-streamed' \
+    '(!d.auth && d.auth_int && ask->streams)' \
+    '(!d.auth && !d.auth_int && ask->streams)'
+
+plant auth-proof-ignored src/auth/credentials.c testAuth \
+  'Credentials.AServerProvesItselfAndGivesTheNextNonce @ digest-proof' \
+    '  return gsec_equal(lower, a->rspauth, len) == GSEC_OK;' \
+    '  return gsec_equal(lower, a->rspauth, len) != GSEC_ERR_INVALID;'
+
+plant auth-proof-of-another src/auth/credentials.c testAuth \
+  'Credentials.AServerProvesItselfAndGivesTheNextNonce @ digest-proof-cnonce' \
+    'its_cnonce == NULL ||
+        strcmp(its_cnonce, a->cnonce) != 0' \
+    'its_cnonce == NULL'
+
+plant auth-next-nonce-counted-on src/auth/credentials.c testAuth \
+  'Credentials.AServerProvesItselfAndGivesTheNextNonce @ digest-nextnonce' \
+    '        (*at)->nc = 0;
+' \
+    ''
+
+plant auth-spaces-unbounded src/auth/credentials.c testAuth \
+  'Credentials.OldPlacesAreForgotten @ spaces-bounded' \
+    '++count == SPACES_MAX' \
+    '++count == SPACES_MAX + 1'
+
+plant auth-nonce-leaked src/auth/credentials.c testAuth \
+  'Credentials.EveryAllocationMayFail @ auth-leak' \
+    '  free_text(a, s->nonce);
+' \
+    ''
+
+plant auth-never-answered src/client/request.c testClient_auth \
+  'ClientAuth.AChallengeIsAnsweredOnTheSameConnection @ challenge-answered' \
+    'head->status != 401 || r->own_answer' \
+    'head->status != 407 || r->own_answer'
+
+plant auth-answered-twice src/client/request.c testClient_auth \
+  'ClientAuth.AWrongAnswerIsNotRepeated @ refused-told' \
+    '  if (result == GHCLI_OK && (!r->answered || aged)) {
+    const GHCLI_AuthAsk ask = ask_of(r);
+    result = ghcli_credentials_choose(
+        store_of(r), &ask, &c, &r->answer, r->answered, &r->space);' \
+    '  if (result == GHCLI_OK && (r->attempts < 5 || aged)) {
+    const GHCLI_AuthAsk ask = ask_of(r);
+    static const GHCLI_AuthAnswer nothing = {0};
+    result = ghcli_credentials_choose(
+        store_of(r), &ask, &c, &nothing, 0, &r->space);'
+
+plant auth-refused-sent-ahead src/client/request.c testClient_auth \
+  'ClientAuth.AWrongAnswerIsNotRepeated @ refused-forgotten' \
+    '    ghcli_credentials_refuse(store_of(r), &r->answer);
+' \
+    ''
+
+plant auth-aged-forever src/client/request.c testClient_auth \
+  'ClientAuth.DigestIsRenewedOnceWhenItsNonceHasAged @ aged-once' \
+    'r->answered && !r->renewed &&' \
+    'r->answered && r->attempts < 9 &&'
+
+plant auth-proof-unread src/client/request.c testClient_auth \
+  'ClientAuth.AServerThatCannotProveItselfFailsIt @ proof-looked-at' \
+    'head->status != 401 && !learn(r, head->fields)' \
+    'head->status == 401 && !learn(r, head->fields)'
+
+plant auth-content-lost src/client/request.c testClient_auth \
+  'ClientAuth.ContentGoesAgain @ challenge-content' \
+    '      (r->sent && r->handler.on_rewind == NULL)) {
+    return 0;
+  }
+  GHCLI_Challenges c;' \
+    '      (r->sent && r->handler.on_rewind == NULL && !r->streams)) {
+    return 0;
+  }
+  r->sent = 0;
+  GHCLI_Challenges c;'
+
+plant auth-own-field-doubled src/client/request.c testClient_auth \
+  'ClientAuth.AFieldOfTheApplicationsOwnIsLeftAlone @ own-answer' \
+    'r->own_answer || is_named(' \
+    'r->own_answer || !is_named('
+
+plant auth-application-unasked src/client/request.c testClient_auth \
+  'ClientAuth.TheApplicationIsAskedOnce @ application-asked' \
+    'r->handler.on_challenge == NULL || r->asked ||' \
+    'r->handler.on_challenge == NULL || r->attempts > 0 ||'
+
+plant auth-application-asked-again src/client/request.c testClient_auth \
+  'ClientAuth.TheApplicationIsAskedOnce @ application-asked-once' \
+    '  r->asked = 1;' \
+    '  r->asked = r->attempts > 4;'
+
+plant auth-request-store-ignored src/client/request.c testClient_auth \
+  'ClientAuth.ARequestsStoreIsInPlaceOfTheClients @ own-store' \
+    'options->credentials ? options->credentials : client->credentials' \
+    'client->credentials ? client->credentials : options->credentials'
+
+plant auth-follows-a-redirect src/client/request.c testClient_auth \
+  'ClientAuth.NothingGoesToAnotherOriginNorBackFromIt @ store-stays' \
+    '    ghcli_credentials_release(r->credentials);
+    r->given = NULL;
+    r->credentials = NULL;' \
+    '    r->given = NULL;'
+
+plant auth-in-the-open src/client/request.c testClient_auth \
+  'ClientAuth.NoSecretGoesOutInTheOpen @ in-the-open' \
+    '  if (!is_open(r) || !has_secret(r)) {' \
+    '  if (!is_open(r) || !has_secret(r) || r->credentials != NULL) {'
+
+plant auth-sensitive-in-the-open src/client/request.c testClient_auth \
+  'ClientAuth.NoSecretGoesOutInTheOpen @ in-the-open' \
+    '    if (f->sensitive || is_named(f, "authorization")' \
+    '    if (is_named(f, "authorization")'
+
+plant auth-localhost-is-open src/client/request.c testClient_auth \
+  'ClientAuth.ThisMachineIsNotInTheOpen @ this-machine' \
+    'u->host_kind == GHCLI_HOST_NAME && ghcli_link_is_localhost(u)' \
+    'u->host_kind == GHCLI_HOST_IPV6 && ghcli_link_is_localhost(u)'
+
+plant auth-memory-told-as-policy src/client/request.c testClient_auth \
+  'ClientAuth.EveryAllocationMayFail @ auth-memory-told' \
+    '        result == GHCLI_ERR_OOM             ? GHCLI_CAUSE_MEMORY
+' \
+    '        result == GHCLI_ERR_LIMIT           ? GHCLI_CAUSE_MEMORY
+'
+
+plant auth-answer-leaked src/client/request.c testClient_auth \
+  'ClientAuth.EveryAllocationMayFail @ auth-memory-leak' \
+    '  ghcli_auth_answer_clear(&r->answer);
+  ghcli_credentials_release(r->given);' \
+    '  ghcli_credentials_release(r->given);'
+
+plant fuzz-decode-ratio src/decode/decode.c fuzz-replay \
+  'no more than the ratio' \
+    '(s->made - 1) / d->max_ratio >= d->used' \
+    '(s->made - 1) / d->max_ratio >= 20 * d->used'
+
+plant fuzz-decode-trailing src/decode/decode.c fuzz-replay \
+  'all is used of what is whole' \
+    '        return GHCLI_DECODE_CORRUPT; // They come after its end.' \
+    '        return GHCLI_DECODE_DONE;'
+
+plant fuzz-challenge-injection src/auth/credentials.c fuzz-replay \
+  'an answer is a field value' \
+    '  add_quoted(t, "realm", s->realm);' \
+    '  add_quoted(t, "realm\r\nX", s->realm);'
+
+# ---- Redirects -------------------------------------------------------------------
+
+plant redirect-head-becomes-get src/client/redirect.c testRedirect \
+  'Redirect.TheMethodThatFollows @ redirect-head-kept' \
+    '    return !is(f->method, f->method_len, "GET") &&
+        !is(f->method, f->method_len, "HEAD");' \
+    '    return !is(f->method, f->method_len, "GET");'
+
+plant redirect-post-kept src/client/redirect.c testRedirect \
+  'Redirect.TheMethodThatFollows @ redirect-post' \
+    'is(f->method, f->method_len, "POST") && !f->policy->keep_post;' \
+    'is(f->method, f->method_len, "POST") && f->policy->keep_post;'
+
+plant redirect-keep-post-unread src/client/redirect.c testRedirect \
+  'Redirect.TheMethodThatFollows @ redirect-keep-post' \
+    'is(f->method, f->method_len, "POST") && !f->policy->keep_post;' \
+    'is(f->method, f->method_len, "POST");'
+
+plant redirect-query-becomes-get src/client/redirect.c testRedirect \
+  'Redirect.TheMethodThatFollows @ redirect-others-kept' \
+    'is(f->method, f->method_len, "POST") && !f->policy->keep_post;' \
+    '!is(f->method, f->method_len, "GET") &&
+        !is(f->method, f->method_len, "HEAD") && !f->policy->keep_post;'
+
+plant redirect-see-other-keeps src/client/redirect.c testRedirect \
+  'Redirect.TheMethodThatFollows @ redirect-see-other' \
+    '    return !is(f->method, f->method_len, "GET") &&
+        !is(f->method, f->method_len, "HEAD");' \
+    '    return is(f->method, f->method_len, "POST");'
+
+plant redirect-any-status src/client/redirect.c testRedirect \
+  'Redirect.OtherResponsesLeadNowhere @ redirect-status' \
+    '  if (f->status != 301 && f->status != 302 && f->status != 303 && f->status != 307 &&
+      f->status != 308) {' \
+    '  if (f->status < 300 || f->status > 399) {'
+
+plant redirect-host-is-origin src/client/redirect.c testRedirect \
+  'Redirect.WhereItLeads @ redirect-port-is-other' \
+    '!ghcli_url_origin_equal(f->url, to);' \
+    'f->url->host_len != to->host_len ||
+        memcmp(f->url->host, to->host, to->host_len) != 0;'
+
+plant redirect-fragment-lost src/client/redirect.c testRedirect \
+  'Redirect.AFragmentStaysUnlessThereIsANewOne @ redirect-fragment' \
+    '  if (to->fragment == NULL && f->url->fragment != NULL) {' \
+    '  if (to->fragment != NULL && f->url->fragment == NULL && to->port == 0) {'
+
+plant redirect-first-of-two src/client/redirect.c testRedirect \
+  'Redirect.ALocationThatCannotBeAskedIsNotFollowed @ redirect-two-locations' \
+    '      ghttp_headers_find(f->fields, "location", at + 1) != GHTTP_HEADERS_NPOS ||
+' \
+    ''
+
+plant redirect-without-tls src/client/redirect.c testRedirect \
+  'Redirect.ALocationThatCannotBeAskedIsNotFollowed @ redirect-no-tls' \
+    '  if (to->scheme == GHCLI_SCHEME_HTTPS && !f->secure) {' \
+    '  if (to->scheme == GHCLI_SCHEME_HTTPS && f->secure > 1) {'
+
+plant redirect-one-too-many src/client/redirect.c testRedirect \
+  'Redirect.WhatThePolicyStops @ redirect-count' \
+    'f->followed >= f->policy->count' \
+    'f->followed > f->policy->count'
+
+plant redirect-to-cleartext src/client/redirect.c testRedirect \
+  'Redirect.WhatThePolicyStops @ redirect-downgrade' \
+    'to->scheme != GHCLI_SCHEME_HTTPS && !f->policy->allow_downgrade) {' \
+    'to->scheme != GHCLI_SCHEME_HTTPS && f->policy->allow_downgrade) {'
+
+plant redirect-content-lost src/client/redirect.c testRedirect \
+  'Redirect.ContentThatCannotBeRepeatedIsNotWantedAgain @ redirect-unrepeatable' \
+    'f->content && !out_how->becomes_get && !f->repeatable' \
+    'f->content && out_how->becomes_get && !f->repeatable'
+
+plant redirect-proxy-credentials-go src/client/redirect.c testRedirect \
+  'Redirect.WhatIsNotForAnotherOrigin @ redirect-credentials' \
+    '"proxy-authorization", "cookie"' \
+    '"cookie"'
+
+plant redirect-sensitive-goes src/client/redirect.c testRedirect \
+  'Redirect.WhatIsNotForAnotherOrigin @ redirect-sensitive' \
+    '(f->sensitive || is_among(f, own))' \
+    'is_among(f, own)'
+
+plant redirect-digest-goes src/client/redirect.c testRedirect \
+  'Redirect.WhatIsAboutContentThatIsNotSent @ redirect-content-fields' \
+    '"content-", "digest", "repr-digest"' \
+    '"content-", "digest"'
+
+plant redirect-told src/client/request.c testClient_redirect \
+  'ClientRedirect.OnlyTheLastResponseIsTold @ redirect-followed' \
+    '  } else if (!answer(r, head) && !redirect(r, head)) {' \
+    '  } else if (!answer(r, head) && (r->redirects <= 99 || !redirect(r, head))) {'
+
+plant redirect-fields-all-go src/client/request.c testClient_redirect \
+  'ClientRedirect.ContentGoesAlongOrDoesNot @ redirect-get-content' \
+    '  q->field_count = ghcli_redirect_keep_fields(
+      &how, (GHCLI_EngineField *)(uintptr_t)q->fields, q->field_count);' \
+    '  if (how.other_origin) {
+    q->field_count = ghcli_redirect_keep_fields(
+        &how, (GHCLI_EngineField *)(uintptr_t)q->fields, q->field_count);
+  }'
+
+plant redirect-secrets-everywhere src/client/request.c testClient_redirect \
+  'ClientRedirect.CredentialsStayWhereTheyWereGivenAndDoNotComeBack @ redirect-secrets-sent' \
+    '  q->field_count = ghcli_redirect_keep_fields(
+      &how, (GHCLI_EngineField *)(uintptr_t)q->fields, q->field_count);' \
+    '  if (how.becomes_get) {
+    q->field_count = ghcli_redirect_keep_fields(
+        &how, (GHCLI_EngineField *)(uintptr_t)q->fields, q->field_count);
+  }'
+
+plant redirect-secrets-restored src/client/request.c testClient_redirect \
+  'ClientRedirect.CredentialsStayWhereTheyWereGivenAndDoNotComeBack @ redirect-secrets-back' \
+    '  uint32_t redirects;
+' \
+    '  uint32_t redirects;
+  GHCLI_EngineField kept[8];
+  size_t kept_count;
+' \
+    '  q->field_count = ghcli_redirect_keep_fields(' \
+    '  if (r->redirects == 0) {
+    r->kept_count = q->field_count < 8 ? q->field_count : 8;
+    memcpy(r->kept, q->fields, r->kept_count * sizeof *r->kept);
+  } else if (r->route.anonymous) {
+    memcpy((void *)(uintptr_t)q->fields, r->kept, r->kept_count * sizeof *r->kept);
+    q->field_count = r->kept_count;
+    r->redirects++;
+    memset(&r->so_far, 0, sizeof r->so_far);
+    again(r, GHCLI_RETRY_AGAIN);
+    return;
+  }
+  q->field_count = ghcli_redirect_keep_fields('
+
+plant redirect-with-the-certificate src/client/link.c testClient_redirect \
+  'ClientRedirect.ACertificateStaysToo @ redirect-identity' \
+    'route->anonymous ? NULL : u' \
+    'u'
+
+plant redirect-policy-of-the-client src/client/request.c testClient_redirect \
+  'ClientRedirect.ALoopEnds @ redirect-own-policy' \
+    'options->redirect ? options->redirect : &client->redirect;' \
+    '&client->redirect;'
+
+plant redirect-not-judged src/client/request.c testClient_redirect \
+  'ClientRedirect.EachPlaceIsJudged @ redirect-allow' \
+    '!c->allow(c->allow_user, how.to)' \
+    '!c->allow(c->allow_user, r->url)'
+
+plant redirect-no-is-yes src/client/request.c testClient_redirect \
+  'ClientRedirect.TheApplicationMaySayNo @ redirect-declined' \
+    '    if (!r->handler.on_redirect(r->user, r, &step)) {' \
+    '    if (r->handler.on_redirect(r->user, r, &step) < 0) {'
+
+plant redirect-rewind-unasked src/client/request.c testClient_redirect \
+  'ClientRedirect.StreamedContentStartsOverOrIsNotSent @ redirect-rewind-asked' \
+    '      !rewind_content(r)) {' \
+    '      !rewind_content(r) && r->redirects > 99) {'
+
+plant redirect-retries-add-up src/client/request.c testClient_redirect \
+  'ClientRedirect.RetriesAreCountedAnewAtEachPlace @ redirect-retries-anew' \
+    '  memset(&r->so_far, 0, sizeof r->so_far);
+' \
+    ''
 
 # ---- Run what was queued above ---------------------------------------------------
 

@@ -1,5 +1,6 @@
 # The servers of tools/oracle/interop.py in one image: nginx, Apache httpd, nghttpd, a small server
-# on Go's net/http (server.go), and the test servers of OpenSSL and GnuTLS. They are oracles by what they do only.
+# on Go's net/http (server.go), Caddy, httpbin, and the test servers of OpenSSL and GnuTLS;
+# and curl, whose redirects are compared with ours. They are oracles by what they do only.
 #
 # Everything the build reads is pinned: the base by digest and Debian's packages by full
 # version, resolved against a dated snapshot of the archive, so the pins do not expire. The
@@ -26,6 +27,8 @@ RUN apt-get install -y --no-install-recommends \
       nginx=1.26.3-3+deb13u9 apache2=2.4.68-1~deb13u1 \
       nghttp2-server=1.64.0-1.1+deb13u1 \
       openssl=3.5.7-1~deb13u2 gnutls-bin=3.8.9-3+deb13u4 \
+      libnginx-mod-http-brotli-filter=1.0.0~rc-6 caddy=2.6.2-12+deb13u1 \
+      python3-httpbin=0.10.2+dfsg-2 gunicorn=23.0.0-1 curl=8.14.1-2+deb13u5 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=gobuild /out/goserver /usr/local/bin/goserver
 COPY serve /usr/local/bin/serve

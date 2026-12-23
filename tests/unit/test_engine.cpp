@@ -57,11 +57,11 @@ struct EngineTest : ::testing::Test {
     script.on_feed = nullptr;
   }
   static int Interim(GHCLI_EngineStream * s, int status) {
-    const GHCLI_EngineHead head = {1, 1, status, "", 0, nullptr, 0};
+    const GHCLI_EngineHead head = {1, 1, status, "", 0, nullptr, 0, 0};
     return ghcli_engine_report_interim(s, &head);
   }
   static int Head(GHCLI_EngineStream * s, int status) {
-    const GHCLI_EngineHead head = {1, 1, status, "", 0, nullptr, 0};
+    const GHCLI_EngineHead head = {1, 1, status, "", 0, nullptr, 0, 0};
     return ghcli_engine_report_head(s, &head);
   }
   static int Content(GHCLI_EngineStream * s, const std::string & text) {

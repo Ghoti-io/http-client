@@ -54,8 +54,15 @@ that first follows it.
 | --- | --- |
 | RFC 1035 | how long a host name and its labels can be |
 | RFC 3986 | how a URL is read, resolved and written |
+| RFC 1952, 7932, 8878, 9659 | gzip, brotli, zstd, and the largest window of zstd in HTTP |
+| RFC 6066 | the name a TLS client says it wants |
+| RFC 6750, 7616, 7617, 8187 | Bearer, Digest and Basic, and how Digest writes a name in Unicode |
 | RFC 6761 | what `localhost` means |
+| RFC 7541 | which fields HTTP/2 must not compress |
 | RFC 9110, 9112, 9113 | HTTP, HTTP/1.1 and HTTP/2 |
+| RFC 9530 | which fields are about the content (its digests) |
+| RFC 10008 | the method QUERY, and what a redirect does to it |
+| RFC 10095 | what may not be sent without TLS |
 | UTS #46, revision 35 | the ASCII form of a host in Unicode |
 
 ## Scope
@@ -84,8 +91,9 @@ several clients exist.
 - `http`, for the HTTP codecs.
 - `net`, for dialing, connections, the pools they are kept in, the memory budget and
   fibers.
+- `compress`, for the content codings.
 - `chron`, for the date in a `Retry-After`.
-- `security`, for the random part of a retry's delay.
+- `security`, for the random part of a retry's delay, and for the hashes of Digest.
 - `tls` and `certificate`, for the settings of TLS, the trusted roots and the client's
   own certificates.
 - `certificate-fetch`, for the evidence that a server's certificate is revoked.
@@ -117,12 +125,15 @@ build.
   in the clear or over TLS (*TLS*), on connections that are kept (*Connections*) and with
   retries (*Sending a request again*). `ghcli_fetch()` collects a small response, and
   `fiber.h` has calls that wait. `examples/get.c` uses it.
+- What stands between a request and the exchanges it takes: *Redirects*, *Decoding* and
+  *Authentication*.
 - Unit tests of all of the above; fuzz harnesses for the URL reader,
-  `tests/fuzz/fuzz_url.cpp`, and the two engines, `tests/fuzz/fuzz_h1_client.cpp` and
-  `tests/fuzz/fuzz_h2_client.cpp`; and the gates `make test` runs.
+  `tests/fuzz/fuzz_url.cpp`, the two engines, `fuzz_h1_client.cpp` and `fuzz_h2_client.cpp`,
+  the decoding of content, `fuzz_decode.cpp`, and challenges with the answers to them,
+  `fuzz_challenge.cpp`; and the gates `make test` runs.
 - `make check-interop` runs the client against nginx, Apache httpd, Go's `net/http`,
-  nghttpd, the test servers of OpenSSL and GnuTLS, and
-  `http-server`'s echo example. All but the last are in one image, built by
+  nghttpd, Caddy, httpbin, the test servers of OpenSSL and GnuTLS, and
+  `http-server`'s echo example, and compares the redirects it follows with curl's. All but the last are in one image, built by
   `make interop-build` from pins in `tools/oracle/containers`. It is not part of
   `make test`, because it needs a container engine. It fails when the image is missing or
   is not as pinned, and after the servers are stopped it requires that a case of each
@@ -136,8 +147,8 @@ build.
 
 `limits.h` holds how much a client may take in or hold, and how long it waits.
 Every field is a `uint64_t`, as in `net`. Every wait ends and every quantity has a
-bound, with two exceptions that have to be written `GHCLI_UNLIMITED`: the content
-of a response and the time of a whole request. Zero is always refused, so it can be
+bound, with three exceptions that have to be written `GHCLI_UNLIMITED`: the content
+of a response, how much larger than its coded form it may be, and the time of a whole request. Zero is always refused, so it can be
 taken for neither "none" nor "no limit".
 
 `ghcli_limits_validate()` and `ghcli_timeouts_validate()` name the field they
@@ -153,6 +164,7 @@ never be the one reached.
 | `max_response_fields` | 100 | what the codec allows |
 | `max_interim_responses` | 8 | a server may send any number of 1xx (RFC 9110 section 15.2) |
 | `max_content_bytes` | none | content is handed over as it arrives and not held |
+| `max_decoded_ratio` | 100 | text rarely shrinks to less than a tenth, and what is made to exhaust a reader by thousands |
 | `max_stream_buffered_bytes` | 256 KiB | keeps a fast connection busy between reads, and holds little for each response |
 | `max_memory_bytes` | 256 MiB | the total, whatever the others add up to |
 
@@ -463,6 +475,96 @@ application streams can be only if its `on_rewind` goes back to the start.
 **The application is told of the last attempt only**: no head, content or end of the others,
 though interim responses are told as they come. `processed` in the end is the worst of all
 attempts, so a request that may have been acted on is never told as one that was not.
+
+## Redirects
+
+`src/client/redirect.c` decides, from the status, the method, `Location` and the settings, and has
+no state. Up to ten are followed for a request (RFC 9110 section 15.4), and the application is told
+of the last response only. `GHCLI_End.redirect_stop` says why a redirect was told and not followed.
+
+| Status | The method after it |
+| --- | --- |
+| 301, 302 | a POST becomes a GET unless `keep_post` is set; any other stays |
+| 303 | GET; HEAD stays |
+| 307, 308 | stays |
+
+**300 and 304 are not followed**: the first asks for a choice, and the second is about a copy the
+application has. More than one `Location` is not followed, because it is not known which is meant.
+
+**What a place was trusted with stays with it.** At another origin, another port included, these are
+dropped: `Authorization`, `Proxy-Authorization`, `Cookie`, `Referer`, `Origin`, every field marked
+`sensitive`, the credentials of a store, and the client's certificate. They stay dropped if the
+request is led back, since the other origin then chooses what they are used for.
+
+**A place is judged as the first one was**, by the address rule and by `allow`. A place that is
+refused ends the request with `policy`, rather than looking like the last response. From `https:` to
+`http:` is not followed unless that is allowed.
+
+**A method that loses its content loses the fields that were about it.** Content that is sent again
+has to be repeatable, as for a retry; if it is not, the redirect is the response.
+
+**The connection is kept** if what is left of the redirect's content is short, as after a cancel.
+
+## Decoding
+
+`src/decode/decode.c` undoes a response's `Content-Encoding`: gzip, deflate, br and zstd, which a
+request asks for in `Accept-Encoding`. The application gets the content and never sees that it was
+coded, but for `GHCLI_Head.decoded`. The fields are told as they came, so `Content-Length` and a
+strong `ETag` are then those of the coded form.
+
+**A request that says something of codings itself gets what comes as it is**: one with an
+`Accept-Encoding` or a `Range` of its own, or with `as_sent`. So does a 206, of which only a part of
+the coded form may be there, and a response with an unknown coding or more than two.
+
+**Small content that becomes large ends the request.** `max_content_bytes` counts what was decoded,
+and `max_decoded_ratio` bounds how much larger than its coded form that may be, once it is past
+1 MiB. Both are looked at while it is decoded. zstd's window is bounded at 8 MiB (RFC 9659).
+
+**It is whole or an error.** Content that ends inside its coding fails, and so do octets after its
+end; several gzip members or zstd frames in a row are one content, as their formats say. `deflate` is
+taken with its zlib wrapping and without, as servers send both. No content at all is taken for empty
+content.
+
+**An application that does not read stops the decoding**, and with it the reading: what waits is
+the coded form, and one piece of what came of it.
+
+## Authentication
+
+`src/auth`: `challenge.c` reads `WWW-Authenticate`, `digest.c` computes, and `credentials.c` is the
+store, with who may be told what. `request.c` calls it before a request goes and when a 401 comes.
+
+**One answer to a 401**, with the strongest scheme it offers that the store has something for. Then
+the next 401 is the response, except that a Digest nonce which the server calls aged is answered once
+more. When the store has nothing, `on_challenge` may give credentials for that one request; it is
+asked once.
+
+**The order** is Digest with SHA-512-256, Digest with SHA-256, Bearer, Basic, Digest with MD5. In the
+clear, MD5 comes before Basic. MD5, and Digest without `qop`, need `allow_old_digest`, because a
+password can be searched for in what they send (RFC 7616 section 5).
+
+**What was accepted is sent unasked** where the challenge said that it belongs: for Basic at and below
+the directory it was asked for in (RFC 7617 section 2.2), for Digest what `domain` lists or the whole
+origin, with a count that goes up. What was refused is not sent unasked again.
+
+**A server that says who it is has to prove it.** An `Authentication-Info` with a wrong `rspauth`
+fails the request.
+
+**`auth-int` is used only if it is all that is offered**, and for content whose octets are there from
+the start.
+
+**Names in Unicode** are normalized to NFC, as RFC 7616 and RFC 7617 ask, when the server says that it
+reads UTF-8.
+
+**No secret goes in the clear** (RFC 10095): a request that carries one to `http:` fails before a
+connection is made, with `insecure`. Excepted are this machine, and origins that the client's
+settings name.
+
+**Digest with SHA-512-256 is the hash of that name in FIPS 180-4**, which has initial values of its
+own. The example in RFC 7616 section 3.9.2 was computed with SHA-512 cut short, and does not
+agree.
+
+**A redirect to another origin ends the use of the store for the request.** Answering a proxy's 407
+is not written yet.
 
 ## Where a request may go
 

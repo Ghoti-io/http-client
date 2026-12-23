@@ -70,7 +70,7 @@ GHCLI_Result ghcli_tls_create(const GHCLI_TlsSettings * settings,
 int ghcli_tls_destroy(GHCLI_Tls * tls);
 
 /** The number of the endpoint for the origin of @p url that offers @p protocol: the same
- *  one each time. */
+ *  one each time. Without a URL, one that has no certificate of the client's. */
 size_t ghcli_tls_choose(
     const GHCLI_Tls * tls, const GHCLI_Url * url, GHCLI_Protocol protocol);
 

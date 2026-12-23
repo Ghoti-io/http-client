@@ -8,7 +8,7 @@ It speaks HTTP/1.1 and HTTP/2, with or without TLS. It is written in C17, works 
 ## What's planned
 
 - WebSocket.
-- Following redirects, and proxies.
+- Proxies, cookies and a cache.
 
 It is built on [HTTP](https://github.com/Ghoti-io/http),
 [Net](https://github.com/Ghoti-io/net) and
@@ -29,6 +29,13 @@ The library has not had its first release, so all of this can still change.
 - Connections are kept and used again, and a request that finds one closed is sent on
   another when that is safe. Repeating a request because of a status such as 503 is
   yours to turn on, in [`retry.h`](include/ghoti.io/http-client/retry.h).
+- Redirects are followed, up to ten, and what you sent only to the first server is not sent
+  to another, in [`redirect.h`](include/ghoti.io/http-client/redirect.h).
+- Content compressed with gzip, deflate, brotli or zstd arrives decompressed, with limits
+  on how large it may become.
+- Signing in with Basic, Bearer and Digest, from credentials that you give a store, in
+  [`auth.h`](include/ghoti.io/http-client/auth.h). They are not sent without TLS unless you
+  say for which server they may be.
 - A small response in one call: `ghcli_fetch()` in
   [`fetch.h`](include/ghoti.io/http-client/fetch.h).
 - The same from a fiber, with calls that wait, in
@@ -69,6 +76,7 @@ cc -o get examples/get.c $(pkg-config --cflags --libs ghoti.io-http-client-0)
 It needs [CUtil](https://github.com/Ghoti-io/cutil),
 [Security](https://github.com/Ghoti-io/security),
 [Unicode](https://github.com/Ghoti-io/unicode),
+[Compress](https://github.com/Ghoti-io/compress),
 [Certificate](https://github.com/Ghoti-io/certificate),
 [TLS](https://github.com/Ghoti-io/tls),
 [Chron](https://github.com/Ghoti-io/chron),

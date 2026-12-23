@@ -401,7 +401,9 @@ size_t ghcli_tls_choose(
     const GHCLI_Tls * t, const GHCLI_Url * url, GHCLI_Protocol protocol) {
   const size_t identities = t->count / PROTOCOLS;
   size_t which = 0;
-  if (t->choose != NULL) {
+  if (url == NULL) {
+    which = 0;
+  } else if (t->choose != NULL) {
     const size_t chosen = t->choose(t->choose_user, url);
     which = chosen < identities - 1 ? chosen + 1 : 0;
   } else {

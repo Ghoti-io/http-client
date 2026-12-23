@@ -1,0 +1,2 @@
+nextnonce="n2", rspauth="0", cnonce="x", nc=00000001, qop=auth
+Digest realm=r, nonce=n, qop=auth, stale=true

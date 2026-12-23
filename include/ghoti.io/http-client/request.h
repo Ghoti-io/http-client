@@ -46,6 +46,16 @@
  * Content the application has begun to send is repeated only if it says that it can
  * start over (`on_rewind`). ::GHCLI_RequestOptions.once rules all of it out.
  *
+ * **A redirect is followed**, ten times at most unless ::GHCLI_RedirectPolicy says
+ * otherwise, and only the last response is told. What is not sent to another origin is in
+ * redirect.h.
+ *
+ * **Content comes decoded.** `gzip`, `deflate`, `br` and `zstd` are asked for and undone,
+ * within ::GHCLI_Limits.max_content_bytes and ::GHCLI_Limits.max_decoded_ratio, as fast as
+ * the application reads. ::GHCLI_Head.decoded says so. Content of any other coding, or of
+ * more than two, is told as it came, and so is that of a request that has its own
+ * `Accept-Encoding`, or a `Range`, or ::GHCLI_RequestOptions.as_sent.
+ *
  * **Threads.** ghcli_request_cancel() and ghcli_request_release() may be called
  * from any thread. Everything else is for the loop's thread, once the request is
  * started, and may be called from inside a callback, for the same request or
@@ -61,7 +71,9 @@
 
 #include <ghoti.io/http-client/macros.h>
 
+#include <ghoti.io/http-client/auth.h>
 #include <ghoti.io/http-client/core.h>
+#include <ghoti.io/http-client/redirect.h>
 #include <ghoti.io/http-client/tls.h>
 #include <ghoti.io/http-client/url.h>
 
@@ -129,6 +141,9 @@ typedef struct GHCLI_Head {
   /** No more of the request's content is wanted: ghcli_request_send() refuses it
    *  from now on. The response still arrives whole. */
   int content_stopped;
+  /** The content is told without the codings in `Content-Encoding`. `Content-Length`,
+   *  `ETag` and digests are still those of the coded form. */
+  int decoded;
 } GHCLI_Head;
 
 // ---- How it ends -------------------------------------------------------------------
@@ -138,6 +153,8 @@ typedef struct GHCLI_Head {
 typedef enum GHCLI_Cause {
   GHCLI_CAUSE_NONE = 0, ///< It has a whole response.
   GHCLI_CAUSE_POLICY,   ///< An address rule or the client's `allow` refused the place.
+  /** A secret would have gone to an `http:` server; auth.h. */
+  GHCLI_CAUSE_INSECURE,
   GHCLI_CAUSE_RESOLVE,  ///< The name has no address, or could not be looked up.
   GHCLI_CAUSE_CONNECT,  ///< No address could be connected to.
   /** TLS failed for a reason that is not the server's certificate: `tls` says which,
@@ -153,6 +170,7 @@ typedef enum GHCLI_Cause {
   GHCLI_CAUSE_CERT_INVALID, ///< It is malformed, or not for this use.
   GHCLI_CAUSE_CERT_POLICY,  ///< ::GHCLI_TlsSettings.peer_policy refused it.
   GHCLI_CAUSE_PROTOCOL, ///< The server broke the protocol.
+  GHCLI_CAUSE_CONTENT,  ///< Content is not of the coding it is said to be, or ends early.
   GHCLI_CAUSE_CUT,      ///< The connection ended inside the response, or before it.
   GHCLI_CAUSE_LIMIT,    ///< A limit was passed; `setting` says which.
   GHCLI_CAUSE_TIMEOUT,  ///< A time limit; `setting` says which.
@@ -205,6 +223,10 @@ typedef struct GHCLI_End {
   const char * setting;
   uint32_t code;       ///< The HTTP/2 error code of a reset stream, else 0.
   uint32_t attempts;   ///< How often it was sent; 0 when it never had a connection.
+  uint32_t redirects;  ///< How many were followed; ghcli_request_url() says where to.
+  /** For a last response that was a redirect, why it was not followed. */
+  GHCLI_RedirectStop redirect_stop;
+  GHCLI_AuthScheme auth; ///< What the library said who asks with, the last time.
   int reused;          ///< The last time, on a connection that had been used before.
   /** What `net` said of making the connection it had last: the failure, the system's
    *  error, how many attempts, how long, and the address. All zero without one. */
@@ -246,6 +268,22 @@ typedef struct GHCLI_RequestHandler {
    * called from inside ghcli_request_send(), which then took nothing.
    */
   int (*on_rewind)(void * user, GHCLI_Request * request);
+  /**
+   * A redirect is about to be followed. Return 0 to have its response told instead. It is
+   * the place to keep a request from leaving a site. NULL follows what the policy allows.
+   * When the method becomes a GET no content is wanted any more, and `on_room` is not
+   * called again. The client's `allow` has said yes before.
+   */
+  int (*on_redirect)(
+      void * user, GHCLI_Request * request, const GHCLI_Redirect * redirect);
+  /**
+   * A 401 that no store answers: fill in @p out, which is all zero, and return 1 to answer
+   * it, or return 0 to have it told. `origin` and `realm` are not looked at. What is
+   * filled in is for this request only, as long as it stays at the origin, and has to be
+   * there until the next callback. It is asked once for a URL.
+   */
+  int (*on_challenge)(void * user, GHCLI_Request * request,
+      const GHCLI_Challenged * challenged, GHCLI_Credential * out);
   /** The end, and the last call. The request may be released here. */
   void (*on_end)(void * user, GHCLI_Request * request, const GHCLI_End * end);
 } GHCLI_RequestHandler;
@@ -279,7 +317,13 @@ typedef struct GHCLI_RequestOptions {
    *  promise that: a POST with a key that the server knows it by, say. The methods that
    *  promise it are those of IANA's registry, GET, HEAD, PUT and DELETE among them. */
   int idempotent;
-  int once; ///< Never send it again, whatever happens.
+  /** Never send it again after a failure or for a status. Following a redirect is
+   *  another matter: `redirect` below. */
+  int once;
+  const GHCLI_RedirectPolicy * redirect; ///< Copied; NULL is the client's.
+  int as_sent; ///< Do not ask for coded content, and tell what comes as it is.
+  /** Who asks, instead of what the client has; NULL is the client's (auth.h). */
+  GHCLI_Credentials * credentials;
   GHCLI_Protocol protocol; ///< Which version of HTTP.
   /** This request's own ::GHCLI_Timeouts.request_ms; 0 is the client's. */
   uint64_t request_ms;
@@ -296,6 +340,7 @@ typedef struct GHCLI_RequestOptions {
  * @param out_request Receives the request; release it with ghcli_request_release().
  * @return ::GHCLI_OK; ::GHCLI_ERR_INVALID for a missing `url`, `on_end` or
  *         `on_room`, or a
+ *         `redirect` that cannot be used, a
  *         method, field or combination that cannot be sent: `CONNECT`; a TRACE with
  *         content or a secret (RFC 9110 section 9.3.8); `expect_continue` without
  *         content; a field that the library writes, or that could split the head;
@@ -316,6 +361,16 @@ GHCLI_API GHCLI_Result ghcli_request_create(GHCLI_Client * client,
 GHCLI_API GHCLI_Result ghcli_request_start(GHCLI_Request * request, GCU_Loop * loop);
 
 /**
+ * @brief Where a request goes, or went: the URL it was made with until a redirect is
+ *        followed, and then that one's.
+ *
+ * @param request The request.
+ * @return The URL, valid until a redirect is followed or the request is released; NULL
+ *         for NULL. Only for the thread of the request's loop, once it is started.
+ */
+GHCLI_API const GHCLI_Url * ghcli_request_url(const GHCLI_Request * request);
+
+/**
  * @brief Send content, for ::GHCLI_CONTENT_LENGTH and ::GHCLI_CONTENT_STREAMED.
  *
  * @param request The request.
@@ -328,8 +383,8 @@ GHCLI_API GHCLI_Result ghcli_request_start(GHCLI_Request * request, GCU_Loop * l
  *        ended, and `on_room` says when to go on with the rest;
  *        it is never called from inside this.
  * @return ::GHCLI_OK; ::GHCLI_ERR_INVALID, with nothing taken, for a request that is
- *         not sending (`on_room` was not called yet, the content has ended, or the
- *         server wants no more), or content that does not add up to the declared length; or why
+ *         not sending (`on_room` was not called yet, the content has ended, a redirect
+ *         made it a GET, or the server wants no more), or content that does not add up to the declared length; or why
  *         the request has ended. A server known to speak HTTP/1.0 only cannot be sent
  *         content of a length not known: the request ends with
  *         ::GHCLI_ERR_UNSUPPORTED and ::GHCLI_CAUSE_PROTOCOL.

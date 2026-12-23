@@ -40,7 +40,8 @@ extern "C" {
 /**
  * @brief No limit.
  *
- * For ::GHCLI_Limits.max_content_bytes and ::GHCLI_Timeouts.request_ms only.
+ * For ::GHCLI_Limits.max_content_bytes, ::GHCLI_Limits.max_decoded_ratio and
+ * ::GHCLI_Timeouts.request_ms only.
  * Every other field needs a limit. Zero never means "no limit": it is refused.
  */
 #define GHCLI_UNLIMITED UINT64_MAX
@@ -67,6 +68,7 @@ extern "C" {
 #define GHCLI_DEFAULT_MAX_RESPONSE_FIELDS 100u
 #define GHCLI_DEFAULT_MAX_INTERIM_RESPONSES 8u
 #define GHCLI_DEFAULT_MAX_CONTENT_BYTES GHCLI_UNLIMITED
+#define GHCLI_DEFAULT_MAX_DECODED_RATIO 100u
 #define GHCLI_DEFAULT_MAX_STREAM_BUFFERED_BYTES ((uint64_t)256 << 10)
 #define GHCLI_DEFAULT_MAX_MEMORY_BYTES ((uint64_t)256 << 20)
 #define GHCLI_DEFAULT_POOL_WAIT_MS 10000u
@@ -132,6 +134,11 @@ typedef struct GHCLI_Limits {
    * At most ::GHCLI_Limits.max_memory_bytes.
    */
   uint64_t max_stream_buffered_bytes;
+  /**
+   * How many times larger than what was received decoded content may be, once it is
+   * over 1 MiB: what a small response can be made to cost. gzip can reach 1,032.
+   */
+  uint64_t max_decoded_ratio;
   /**
    * Memory for all of the client: connections, heads, content waiting to be read.
    */

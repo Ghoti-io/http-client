@@ -30,6 +30,7 @@
 #include <ghoti.io/http-client/macros.h>
 
 #include <ghoti.io/http-client/allocator.h>
+#include <ghoti.io/http-client/auth.h>
 #include <ghoti.io/http-client/client.h>
 #include <ghoti.io/http-client/core.h>
 #include <ghoti.io/http-client/fetch.h>
@@ -37,6 +38,7 @@
 #include <ghoti.io/http-client/libver.h>
 #include <ghoti.io/http-client/limits.h>
 #include <ghoti.io/http-client/request.h>
+#include <ghoti.io/http-client/redirect.h>
 #include <ghoti.io/http-client/retry.h>
 #include <ghoti.io/http-client/tls.h>
 #include <ghoti.io/http-client/url.h>

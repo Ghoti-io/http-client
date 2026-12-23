@@ -34,6 +34,7 @@
 
 #include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/cutil/mutex.h>
+#include <ghoti.io/compress/registry.h>
 #include <ghoti.io/net/budget.h>
 #include <ghoti.io/net/clock.h>
 #include <ghoti.io/net/dial.h>
@@ -74,6 +75,11 @@ struct GHCLI_Client {
   GCU_Atomic_Size request_count; ///< Requests not yet freed.
   GCU_Atomic_Size connections;   ///< Links and lanes not yet freed.
   GHCLI_RetryPolicy retry;
+  GHCLI_RedirectPolicy redirect;
+  GHCLI_Credentials * credentials;
+  GHCLI_Url ** cleartext;        ///< Origins that secrets go to without TLS.
+  size_t cleartext_count;
+  gcomp_registry_t * codings;    ///< Only read once there is a client.
   GNIO_PoolTotal * total;        ///< What the lanes' pools share.
   GCU_MUTEX_T lock;
   GHCLI_Lane * lanes;            ///< Under the lock.

@@ -37,7 +37,8 @@ TEST(Client, AGetIsSentAndItsResponseTold) {
   // The fragment stays here (RFC 9110 section 7.1).
   EXPECT_EQ(s.peers.at(0).seen,
       "GET /a/b?q=1 HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(s.port) +
-          "\r\nUser-Agent: ghoti.io-http-client\r\n\r\n")
+          "\r\nUser-Agent: ghoti.io-http-client\r\n"
+            "Accept-Encoding: gzip, deflate, br, zstd\r\n\r\n")
       << "[check: request-as-sent]";
   EXPECT_EQ(t.status, 200);
   EXPECT_EQ(t.first, "one");

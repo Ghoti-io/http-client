@@ -44,6 +44,8 @@ const Row<GHCLI_Limits> kLimits[] = {
         UINT64_MAX, 1, UINT64_MAX, true},
     {"max_stream_buffered_bytes", &GHCLI_Limits::max_stream_buffered_bytes,
         262144u, 1, kInt, false},
+    {"max_decoded_ratio", &GHCLI_Limits::max_decoded_ratio,
+        100u, 1, UINT64_MAX, true},
     {"max_memory_bytes", &GHCLI_Limits::max_memory_bytes,
         268435456u, 1, UINT64_MAX - 1, false},
 };

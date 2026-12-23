@@ -24,7 +24,8 @@
  * A request (request.h), which has a connection (link.h) for each time it is sent.
  *
  * It waits for one in the pool of its loop, is told that it has one, and begins on it.
- * When that attempt has ended it is over, or it waits again: retry.c decides. Every way
+ * When that attempt has ended it is over, or it waits again: retry.c decides, and
+ * redirect.c whether that is for another place. Every way
  * in from the loop or the application is between enter() and leave(), and what touches
  * the connection between ghcli_link_enter() and ghcli_link_leave() inside of that. The
  * outermost leave() sets the one timer or, once the request has ended, takes it apart.
@@ -49,10 +50,13 @@
 
 #include <string.h>
 
+#include "../auth/auth.h"
+#include "../decode/decode.h"
 #include "../engine/engine.h"
 #include "../engine/h2.h"
 #include "internal.h"
 #include "link.h"
+#include "redirect.h"
 #include "retry.h"
 
 struct GHCLI_Request {
@@ -70,11 +74,12 @@ struct GHCLI_Request {
   int canceled;
   int over; // ended: the loop may be gone, so nothing is posted to it
 
-  // As it was asked for; not changed after create.
+  // As it was asked for; only a redirect changes any of it.
   GHCLI_RequestHandler handler;
   void * user;
-  GHCLI_Url * url;
-  char * text;     // the block that the strings below are in
+  GHCLI_Url * url; // with the fragment it was given
+  char * place;    // the block that has the authority and the target of `ask`,
+  char * text;     // and the one for the rest of its strings
   GHCLI_EngineRequest ask;
   GNIO_AddressRule rule;
   int ruled;
@@ -85,6 +90,10 @@ struct GHCLI_Request {
   int idempotent;
   int once;
   GHCLI_Protocol protocol;
+  GHCLI_RedirectPolicy redirect;
+  int decode; // what comes, if it can be
+  int own_answer; // it has an `Authorization` that the application wrote
+  GHCLI_Credentials * credentials; // the client's or its own; NULL once it is redirected
   void * extra;
   void (*extra_free)(void * extra);
 
@@ -109,7 +118,24 @@ struct GHCLI_Request {
   uint64_t timer_at;
   int resetting; // it was canceled to be set to an earlier time
 
-  // Of all its attempts.
+  // Content that is decoded. Between the engine and the application is only pump().
+  GHCLI_Decoder * decoder;
+  size_t unread;  // decoded, and not yet consumed
+  int pumping;
+  int more;       // something came while it was
+  int over_there; // the engine has reported `there`,
+  GHCLI_EngineEnd there; // which is told when all that came has been
+  GHTTP_Headers * trailers;
+
+  // Who asks. `answered` and `asked` are of this place.
+  GHCLI_Credentials * given; // what `on_challenge` gave, in a store of its own
+  uint64_t space;            // what a challenge was found to be for
+  int answered;              // challenges
+  int renewed;               // and one whose nonce had aged
+  int asked;                 // the application was
+  GHCLI_AuthAnswer answer;   // what the last attempt had with it
+
+  // Of all its attempts, `so_far` and `plan` of those at this place.
   GHCLI_RetrySoFar so_far;
   GHCLI_RetryHow plan; // the attempt under way is given up for this
   uint64_t delay_ms;
@@ -118,6 +144,9 @@ struct GHCLI_Request {
   int reused;    // the last one's connection had been used
   int sent;      // the application gave content that was taken
   GHCLI_Processed worst;
+  GHCLI_RedirectHow next; // with a `to`, the attempt under way is given up for it
+  uint32_t redirects;
+  GHCLI_RedirectStop redirect_stop;
   GNIO_DialReport report;
   GHCLI_TlsReport tls;
 };
@@ -125,10 +154,10 @@ struct GHCLI_Request {
 // ---- Names ------------------------------------------------------------------------
 
 const char * ghcli_cause_string(GHCLI_Cause cause) {
-  static const char * const names[] = {"none", "policy", "resolve", "connect",
-      "tls", "cert-name", "cert-expired", "cert-not-yet-valid", "cert-issuer",
+  static const char * const names[] = {"none", "policy", "insecure", "resolve",
+      "connect", "tls", "cert-name", "cert-expired", "cert-not-yet-valid", "cert-issuer",
       "cert-revoked", "cert-unchecked", "cert-invalid", "cert-policy", "protocol",
-      "cut", "limit", "timeout", "refused", "canceled", "memory", "internal"};
+      "content", "cut", "limit", "timeout", "refused", "canceled", "memory", "internal"};
   _Static_assert(sizeof names / sizeof *names == GHCLI_CAUSE_COUNT, "a name each");
   return (unsigned)cause < GHCLI_CAUSE_COUNT ? names[cause] : "unknown";
 }
@@ -154,7 +183,14 @@ static void unref(GHCLI_Request * r) {
   if (r->extra_free != NULL) {
     r->extra_free(r->extra);
   }
+  ghcli_auth_answer_clear(&r->answer);
+  ghcli_credentials_release(r->given);
+  ghcli_credentials_release(r->credentials);
+  ghcli_decoder_destroy(r->decoder);
+  ghttp_headers_destroy(r->trailers);
   gcu_allocator_free(c->alloc, r->text);
+  gcu_allocator_free(c->alloc, r->place);
+  ghcli_url_free(r->next.to);
   ghcli_url_free(r->url);
   (void)GCU_MUTEX_DESTROY(r->lock);
   gcu_allocator_free(c->alloc, r);
@@ -232,7 +268,10 @@ static void finish(GHCLI_Request * r, GHCLI_Result result, GHCLI_Cause cause,
       .setting = setting,
       .code = code,
       .attempts = r->attempts,
+      .auth = r->answer.scheme,
       .reused = r->reused,
+      .redirects = r->redirects,
+      .redirect_stop = r->redirect_stop,
       .dial = r->report,
       .tls = r->tls};
   if (heard(r)) {
@@ -290,6 +329,18 @@ static int set_delay(GHCLI_Request * r, const GHTTP_Headers * fields) {
   return may;
 }
 
+// Have the application's content start over, if any of it was taken.
+static int rewind_content(GHCLI_Request * r) {
+  if (r->sent) {
+    if (!r->handler.on_rewind(r->user, r)) {
+      return 0;
+    }
+    r->sent = 0;
+    r->rewinds++;
+  }
+  return 1;
+}
+
 // Whether to send it again after what @p f says, and how. The application's content is
 // back at its start after a yes.
 static GHCLI_RetryHow decide(
@@ -306,21 +357,188 @@ static GHCLI_RetryHow decide(
   if (how == GHCLI_RETRY_STOP || (how == GHCLI_RETRY_LATER && !set_delay(r, fields))) {
     return GHCLI_RETRY_STOP;
   }
-  if (r->sent) {
-    if (!r->handler.on_rewind(r->user, r)) {
-      return GHCLI_RETRY_STOP;
-    }
-    r->sent = 0;
-    r->rewinds++;
-  }
-  return how;
+  return rewind_content(r) ? how : GHCLI_RETRY_STOP;
 }
 
 static void on_ready(void * user, GNIO_PoolWait * wait, GNIO_PoolOutcome outcome,
     GNIO_PoolPlace * place, GNIO_Result result);
 
+// ---- Who asks -----------------------------------------------------------------------
+
+static GHCLI_Credentials * store_of(const GHCLI_Request * r) {
+  return r->given ? r->given : r->credentials;
+}
+
+static GHCLI_AuthAsk ask_of(const GHCLI_Request * r) {
+  const GHCLI_EngineRequest * q = &r->ask;
+  return (GHCLI_AuthAsk){.url = r->url,
+      .method = q->method,
+      .method_len = q->method_len,
+      .target = q->target,
+      .target_len = q->target_len,
+      .streams = r->streams,
+      .body = r->body,
+      .body_len = r->body_len};
+}
+
+// Whether what is sent to where it goes now can be read on the way (RFC 10095 section 3).
+static int is_open(const GHCLI_Request * r) {
+  const GHCLI_Url * u = r->url;
+  static const uint8_t loopback[16] = {[15] = 1};
+  if (u->scheme == GHCLI_SCHEME_HTTPS ||
+      (u->host_kind == GHCLI_HOST_IPV4 && u->address[0] == 127) ||
+      (u->host_kind == GHCLI_HOST_IPV6 && memcmp(u->address, loopback, 16) == 0) ||
+      (u->host_kind == GHCLI_HOST_NAME && ghcli_link_is_localhost(u))) {
+    return 0;
+  }
+  for (size_t i = 0; i < r->client->cleartext_count; i++) {
+    if (ghcli_url_origin_equal(r->client->cleartext[i], u)) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int is_named(const GHCLI_Field * f, const char * name);
+
+static int has_secret(const GHCLI_Request * r) {
+  for (size_t i = 0; i < r->ask.field_count; i++) {
+    const GHCLI_EngineField * f = &r->ask.fields[i];
+    if (f->sensitive || is_named(f, "authorization") ||
+        is_named(f, "proxy-authorization")) {
+      return 1;
+    }
+  }
+  const GHCLI_AuthAsk ask = ask_of(r);
+  return !r->own_answer && ghcli_credentials_would(store_of(r), &ask, r->space);
+}
+
+static int is_insecure(GHCLI_Request * r) {
+  if (!is_open(r) || !has_secret(r)) {
+    return 0;
+  }
+  ghcli_request_fail(r, GHCLI_ERR_REFUSED, GHCLI_CAUSE_INSECURE, NULL);
+  return 1;
+}
+
+// What goes with the next attempt. 0 when that failed, which was said.
+static int say_who(GHCLI_Request * r) {
+  ghcli_auth_answer_clear(&r->answer);
+  if (r->own_answer) {
+    return 1;
+  }
+  const GHCLI_AuthAsk ask = ask_of(r);
+  const GHCLI_Result result = ghcli_credentials_answer(
+      store_of(r), &ask, r->space, r->client->alloc, &r->answer);
+  if (result != GHCLI_OK) {
+    ghcli_request_fail(r, result,
+        result == GHCLI_ERR_OOM ? GHCLI_CAUSE_MEMORY : GHCLI_CAUSE_INTERNAL, NULL);
+  }
+  return result == GHCLI_OK;
+}
+
+// Have the application answer, in a store of the request's own.
+static GHCLI_Result ask_application(GHCLI_Request * r, const GHCLI_Challenges * c) {
+  GHCLI_Challenge list[GHCLI_CHALLENGES_MAX];
+  const GHCLI_Challenged challenged = {.url = r->url,
+      .challenges = list,
+      .challenge_count = ghcli_challenges_tell(c, list),
+      .refused = r->answer.scheme};
+  if (r->handler.on_challenge == NULL || r->asked || challenged.challenge_count == 0) {
+    return GHCLI_OK;
+  }
+  r->asked = 1;
+  GHCLI_Credential credential;
+  memset(&credential, 0, sizeof credential);
+  if (!r->handler.on_challenge(r->user, r, &challenged, &credential) || !heard(r)) {
+    return GHCLI_OK;
+  }
+  credential.origin = r->url;
+  credential.realm = NULL;
+  GHCLI_Credentials * given = NULL;
+  GHCLI_Result result = ghcli_credentials_create(r->client->alloc, &given);
+  if (result == GHCLI_OK) {
+    result = ghcli_credentials_add(given, &credential);
+  }
+  if (result != GHCLI_OK) {
+    ghcli_credentials_release(given);
+    return result;
+  }
+  ghcli_credentials_release(r->given);
+  r->given = given;
+  const GHCLI_AuthAsk ask = ask_of(r);
+  static const GHCLI_AuthAnswer nothing = {0};
+  return ghcli_credentials_choose(given, &ask, c, &nothing, 0, &r->space);
+}
+
+// Whether a 401 is kept from the application: it is answered, or ends the request.
+static int answer(GHCLI_Request * r, const GHCLI_EngineHead * head) {
+  if (head->status != 401 || r->own_answer || r->why_cause != GHCLI_CAUSE_NONE ||
+      !heard(r) || (store_of(r) == NULL && r->handler.on_challenge == NULL) ||
+      (r->sent && r->handler.on_rewind == NULL)) {
+    return 0;
+  }
+  GHCLI_Challenges c;
+  GHCLI_Result result = ghcli_challenges_read(
+      head->fields, "www-authenticate", r->client->alloc, &c);
+  r->space = 0;
+  // An answer is wrong when it was made for this server's challenge, unless its nonce has
+  // only aged; what was sent unasked may have been for another.
+  const int aged = r->answered && !r->renewed && r->answer.scheme == GHCLI_AUTH_DIGEST;
+  if (result == GHCLI_OK && (!r->answered || aged)) {
+    const GHCLI_AuthAsk ask = ask_of(r);
+    result = ghcli_credentials_choose(
+        store_of(r), &ask, &c, &r->answer, r->answered, &r->space);
+    r->renewed = r->renewed || r->answered;
+  }
+  if (result == GHCLI_OK && r->space == 0) {
+    ghcli_credentials_refuse(store_of(r), &r->answer);
+    result = ask_application(r, &c);
+  }
+  ghcli_challenges_free(&c);
+  if (result != GHCLI_OK) {
+    ghcli_request_fail(r, result,
+        result == GHCLI_ERR_OOM             ? GHCLI_CAUSE_MEMORY
+            : result == GHCLI_ERR_INVALID ? GHCLI_CAUSE_POLICY
+                                          : GHCLI_CAUSE_INTERNAL,
+        NULL);
+    return 1;
+  }
+  if (r->space == 0) {
+    return 0;
+  }
+  if (is_insecure(r)) {
+    return 1;
+  }
+  if (!rewind_content(r)) {
+    r->space = 0;
+    return 0;
+  }
+  r->answered = 1;
+  // Section 15.5.2 of RFC 9110: the server did nothing. The engine reads what is left of
+  // the response if that is short, and the connection is kept.
+  r->plan = GHCLI_RETRY_AGAIN;
+  (void)ghcli_engine_cancel(&r->stream, ghcli_now_ms());
+  return 1;
+}
+
+// What a server says of an answer it took. 0 when it does not know the password.
+static int learn(GHCLI_Request * r, const GHTTP_Headers * fields) {
+  const GHCLI_Result result = ghcli_credentials_learn(store_of(r), &r->answer, fields);
+  if (result != GHCLI_OK) {
+    ghcli_request_fail(r, result,
+        result == GHCLI_ERR_OOM ? GHCLI_CAUSE_MEMORY : GHCLI_CAUSE_PROTOCOL, NULL);
+  }
+  return result == GHCLI_OK;
+}
+
+// ---- Its way to a connection ----------------------------------------------------------
+
 // Wait for a connection.
 static void attempt(GHCLI_Request * r, GNIO_PoolUse use) {
+  if (is_insecure(r)) {
+    return;
+  }
   r->retry_at = GHCLI_NO_DEADLINE;
   r->route.protocol = r->protocol != GHCLI_PROTOCOL_ANY ? r->protocol
       : r->url->scheme != GHCLI_SCHEME_HTTPS || ghcli_origins_is_old(r->client, r->url)
@@ -361,6 +579,144 @@ static void again(GHCLI_Request * r, GHCLI_RetryHow how) {
   attempt(r, how == GHCLI_RETRY_NEW ? GNIO_POOL_NEW : GNIO_POOL_ANY);
 }
 
+// ---- Sending it elsewhere ---------------------------------------------------------------
+
+// Make @p url, which becomes the request's, the place it goes to.
+static GHCLI_Result set_place(GHCLI_Request * r, GHCLI_Url * url) {
+  const size_t query = url->query == NULL ? 0 : 1 + url->query_len;
+  size_t host = 0;
+  (void)ghcli_url_write_host(url, NULL, 0, &host);
+  char * text =
+      gcu_allocator_malloc(r->client->alloc, host + 1 + url->path_len + query);
+  if (text == NULL) {
+    return GHCLI_ERR_OOM;
+  }
+  (void)ghcli_url_write_host(url, text, host + 1, NULL);
+  char * target = text + host + 1;
+  memcpy(target, url->path, url->path_len);
+  if (query > 0) {
+    target[url->path_len] = '?';
+    memcpy(target + url->path_len + 1, url->query, url->query_len);
+  }
+  r->ask.scheme = url->scheme == GHCLI_SCHEME_HTTPS ? "https" : "http";
+  r->ask.authority = text;
+  r->ask.authority_len = host;
+  r->ask.target = target;
+  r->ask.target_len = url->path_len + query;
+  gcu_allocator_free(r->client->alloc, r->place);
+  ghcli_url_free(r->url);
+  r->place = text;
+  r->url = url;
+  r->route.url = url;
+  return GHCLI_OK;
+}
+
+// Whether a final head is kept from the application: it is a redirect to be followed, or
+// one that ends the request.
+static int redirect(GHCLI_Request * r, const GHCLI_EngineHead * head) {
+  if (r->why_cause != GHCLI_CAUSE_NONE || !heard(r)) {
+    return 0;
+  }
+  const GHCLI_Client * c = r->client;
+  const GHCLI_EngineRequest * q = &r->ask;
+  const GHCLI_RedirectFacts facts = {.status = head->status,
+      .fields = head->fields,
+      .url = r->url,
+      .method = q->method,
+      .method_len = q->method_len,
+      .content = q->content != GHCLI_ENGINE_CONTENT_NONE,
+      .repeatable = !r->sent || r->handler.on_rewind != NULL,
+      .secure = c->tls != NULL,
+      .followed = r->redirects,
+      .policy = &r->redirect};
+  GHCLI_RedirectHow how;
+  if (ghcli_redirect_decide(&facts, c->alloc, &how) != GHCLI_OK) {
+    ghcli_request_fail(r, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);
+    return 1;
+  }
+  r->redirect_stop = how.stop;
+  if (how.to == NULL) {
+    return 0;
+  }
+  if (c->allow != NULL && !c->allow(c->allow_user, how.to)) {
+    ghcli_url_free(how.to);
+    ghcli_request_fail(r, GHCLI_ERR_REFUSED, GHCLI_CAUSE_POLICY, NULL);
+    return 1;
+  }
+  if (r->handler.on_redirect != NULL) {
+    const GHCLI_Redirect step = {.status = head->status,
+        .fields = head->fields,
+        .from = r->url,
+        .to = how.to,
+        .method = how.becomes_get ? "GET" : q->method,
+        .other_origin = how.other_origin,
+        .number = r->redirects + 1};
+    if (!r->handler.on_redirect(r->user, r, &step)) {
+      r->redirect_stop = GHCLI_REDIRECT_DECLINED;
+    }
+  }
+  if (r->redirect_stop == GHCLI_REDIRECT_NONE && !how.becomes_get &&
+      !rewind_content(r)) {
+    r->redirect_stop = GHCLI_REDIRECT_CONTENT;
+  }
+  if (r->redirect_stop != GHCLI_REDIRECT_NONE) {
+    ghcli_url_free(how.to);
+    return 0;
+  }
+  // The engine reads what is left of the response if that is short, and the connection
+  // is kept.
+  r->next = how;
+  r->worst = GHCLI_PROCESSED_YES;
+  (void)ghcli_engine_cancel(&r->stream, ghcli_now_ms());
+  return 1;
+}
+
+// The response that said so is over: go there.
+static void follow(GHCLI_Request * r) {
+  const GHCLI_RedirectHow how = r->next;
+  r->next.to = NULL;
+  if (set_place(r, how.to) != GHCLI_OK) {
+    ghcli_url_free(how.to);
+    ghcli_request_fail(r, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);
+    return;
+  }
+  GHCLI_EngineRequest * q = &r->ask;
+  if (how.becomes_get) {
+    q->method = "GET";
+    q->method_len = 3;
+    q->content = GHCLI_ENGINE_CONTENT_NONE;
+    q->content_length = 0;
+    q->expect_continue = 0;
+    r->idempotent = 1;
+    r->streams = 0;
+    r->sent = 0;
+    r->body = NULL;
+    r->body_len = 0;
+  }
+  // They are the request's own, in `text`; what is dropped here never comes back.
+  q->field_count = ghcli_redirect_keep_fields(
+      &how, (GHCLI_EngineField *)(uintptr_t)q->fields, q->field_count);
+  if (how.other_origin) {
+    r->route.anonymous = 1;
+    r->own_answer = 0;
+    ghcli_credentials_release(r->given);
+    ghcli_credentials_release(r->credentials);
+    r->given = NULL;
+    r->credentials = NULL;
+  }
+  r->space = 0;
+  r->answered = 0;
+  r->renewed = 0;
+  r->asked = 0;
+  r->redirects++;
+  memset(&r->so_far, 0, sizeof r->so_far);
+  again(r, GHCLI_RETRY_AGAIN);
+}
+
+const GHCLI_Url * ghcli_request_url(const GHCLI_Request * r) {
+  return r == NULL ? NULL : r->url;
+}
+
 // ---- What the engine reports ---------------------------------------------------------
 
 static void tell_interim(void * user, const GHCLI_EngineHead * head) {
@@ -372,11 +728,110 @@ static void tell_interim(void * user, const GHCLI_EngineHead * head) {
   leave(r);
 }
 
+static void finish_there(GHCLI_Request * r) {
+  const GHCLI_EngineEnd * e = &r->there;
+  finish(r, e->result, e->cause, e->processed, e->setting, e->code);
+}
+
+// Decode and tell what the application has room for, and the end when that is all.
+static void pump(GHCLI_Request * r) {
+  if (r->pumping) {
+    r->more = 1;
+    return;
+  }
+  const size_t most = (size_t)r->client->limits.max_stream_buffered_bytes;
+  r->pumping = 1;
+  do {
+    r->more = 0;
+    GHCLI_DecodeStep step = GHCLI_DECODE_DATA;
+    while (step == GHCLI_DECODE_DATA && r->unread < most && !r->ended) {
+      const uint8_t * data = NULL;
+      size_t len = 0;
+      step = ghcli_decoder_take(r->decoder, most - r->unread, &data, &len);
+      if (step == GHCLI_DECODE_DATA && r->handler.on_content != NULL && heard(r)) {
+        r->unread += len;
+        r->handler.on_content(r->user, r, data, len);
+      }
+    }
+    if (r->ended) {
+      break;
+    }
+    // Room for as much as was decoded. What that lets in comes back here.
+    const size_t used = ghcli_decoder_used(r->decoder);
+    if (used > 0 && r->stream.engine != NULL) {
+      GHCLI_Link * l = r->link;
+      ghcli_link_enter(l);
+      (void)ghcli_engine_consume(&r->stream, ghcli_now_ms(), used);
+      ghcli_link_leave(l);
+    }
+    switch (step) {
+    case GHCLI_DECODE_DATA:
+      break; // The application has enough.
+    case GHCLI_DECODE_MORE:
+      if (r->over_there && !r->more) {
+        finish_there(r);
+      }
+      break;
+    case GHCLI_DECODE_DONE:
+      if (r->trailers != NULL && r->handler.on_trailers != NULL && heard(r)) {
+        r->handler.on_trailers(r->user, r, r->trailers);
+      }
+      finish_there(r);
+      break;
+    case GHCLI_DECODE_CORRUPT:
+      ghcli_request_fail(r, GHCLI_ERR_CORRUPT, GHCLI_CAUSE_CONTENT, NULL);
+      break;
+    case GHCLI_DECODE_SIZE:
+      ghcli_request_fail(r, GHCLI_ERR_LIMIT, GHCLI_CAUSE_LIMIT, "max_content_bytes");
+      break;
+    case GHCLI_DECODE_RATIO:
+      ghcli_request_fail(r, GHCLI_ERR_LIMIT, GHCLI_CAUSE_LIMIT, "max_decoded_ratio");
+      break;
+    case GHCLI_DECODE_MEMORY:
+      ghcli_request_fail(r, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);
+      break;
+    case GHCLI_DECODE_INTERNAL:
+      ghcli_request_fail(r, GHCLI_ERR_INTERNAL, GHCLI_CAUSE_INTERNAL, NULL);
+      break;
+    }
+  } while (r->more && !r->ended);
+  r->pumping = 0;
+}
+
+// The head of the response that is the application's.
+static void tell_final(GHCLI_Request * r, const GHCLI_EngineHead * head) {
+  GHCLI_Head told = *head;
+  GHCLI_Coding codings[GHCLI_CODINGS_MAX];
+  const int is_head =
+      r->ask.method_len == 4 && memcmp(r->ask.method, "HEAD", 4) == 0;
+  const size_t count = !r->decode || is_head || head->status == 204 ||
+          head->status == 206 || head->status == 304
+      ? 0
+      : ghcli_codings_of(head->fields, codings);
+  if (count > 0) {
+    const GHCLI_Client * c = r->client;
+    if (ghcli_decoder_create(c->alloc, c->codings, codings, count,
+            c->limits.max_content_bytes, c->limits.max_decoded_ratio,
+            &r->decoder) != GHCLI_OK) {
+      ghcli_request_fail(r, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);
+      return;
+    }
+    told.decoded = 1;
+  }
+  if (r->handler.on_head != NULL && heard(r)) {
+    r->handler.on_head(r->user, r, &told);
+  }
+}
+
 static void tell_head(void * user, const GHCLI_EngineHead * head) {
   GHCLI_Request * r = user;
   enter(r);
   r->phase = GHCLI_PHASE_RECEIVING;
   ghcli_link_heard(r->link, head->fields);
+  if (head->status != 401 && !learn(r, head->fields)) {
+    leave(r);
+    return;
+  }
   const GHCLI_RetryHow how =
       decide(r, (GHCLI_RetryFacts){.status = head->status}, head->fields);
   if (how != GHCLI_RETRY_STOP) {
@@ -388,8 +843,8 @@ static void tell_head(void * user, const GHCLI_EngineHead * head) {
     // connection is kept.
     r->plan = how;
     (void)ghcli_engine_cancel(&r->stream, ghcli_now_ms());
-  } else if (r->handler.on_head != NULL && heard(r)) {
-    r->handler.on_head(r->user, r, head);
+  } else if (!answer(r, head) && !redirect(r, head)) {
+    tell_final(r, head);
   }
   leave(r);
 }
@@ -397,7 +852,16 @@ static void tell_head(void * user, const GHCLI_EngineHead * head) {
 static void tell_content(void * user, const uint8_t * data, size_t len) {
   GHCLI_Request * r = user;
   enter(r);
-  if (r->handler.on_content != NULL && heard(r)) {
+  if (r->decoder != NULL) {
+    if (ghcli_decoder_give(r->decoder, data, len) != GHCLI_OK) {
+      ghcli_request_fail(r, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);
+    } else {
+      pump(r);
+      if (ghcli_decoder_keep(r->decoder) != GHCLI_OK) {
+        ghcli_request_fail(r, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);
+      }
+    }
+  } else if (r->handler.on_content != NULL && heard(r)) {
     r->handler.on_content(r->user, r, data, len);
   } else {
     (void)ghcli_engine_consume(&r->stream, ghcli_now_ms(), len);
@@ -408,7 +872,15 @@ static void tell_content(void * user, const uint8_t * data, size_t len) {
 static void tell_trailers(void * user, const GHTTP_Headers * trailers) {
   GHCLI_Request * r = user;
   enter(r);
-  if (r->handler.on_trailers != NULL && heard(r)) {
+  if (!learn(r, trailers)) {
+    leave(r);
+    return;
+  }
+  if (r->decoder != NULL) {
+    if (ghcli_fields_copy(r->client->alloc, trailers, &r->trailers) != GHCLI_OK) {
+      ghcli_request_fail(r, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);
+    }
+  } else if (r->handler.on_trailers != NULL && heard(r)) {
     r->handler.on_trailers(r->user, r, trailers);
   }
   leave(r);
@@ -456,6 +928,8 @@ static void tell_end(void * user, const GHCLI_EngineEnd * end) {
   ghcli_link_done(l);
   if (end->cause == GHCLI_CAUSE_CANCELED && r->why_cause != GHCLI_CAUSE_NONE) {
     finish(r, r->why, r->why_cause, end->processed, r->why_setting, 0);
+  } else if (r->next.to != NULL) {
+    follow(r);
   } else if (r->plan != GHCLI_RETRY_STOP) {
     again(r, r->plan);
   } else {
@@ -469,7 +943,16 @@ static void tell_end(void * user, const GHCLI_EngineEnd * end) {
         : decide(r,
               (GHCLI_RetryFacts){.cause = end->cause, .processed = end->processed},
               NULL);
-    if (how == GHCLI_RETRY_STOP) {
+    if (how == GHCLI_RETRY_STOP && r->decoder != NULL) {
+      // Some of the content may wait to be read.
+      r->over_there = 1;
+      r->there = *end;
+      r->worst = end->processed > r->worst ? end->processed : r->worst;
+      if (end->result == GHCLI_OK) {
+        ghcli_decoder_end(r->decoder);
+      }
+      pump(r);
+    } else if (how == GHCLI_RETRY_STOP) {
       finish(r, end->result, end->cause, end->processed, end->setting, end->code);
     } else {
       r->worst = end->processed > r->worst ? end->processed : r->worst;
@@ -490,10 +973,21 @@ static const GHCLI_EngineHandler HANDLER = {.on_interim = tell_interim,
 
 static void start_on(GHCLI_Request * r, GHCLI_Link * l) {
   ghcli_link_enter(l);
+  if (!say_who(r)) {
+    ghcli_link_decline(l);
+    ghcli_link_leave(l);
+    return;
+  }
+  GHCLI_EngineRequest q = r->ask;
+  if (r->answer.value != NULL) {
+    // fill() left room for it.
+    ((GHCLI_EngineField *)(uintptr_t)q.fields)[q.field_count++] = (GHCLI_EngineField){
+        "Authorization", 13, r->answer.value, r->answer.len, 1};
+  }
   r->link = l;
   r->reused = gnio_pool_place_uses(l->place) > 1;
   r->phase = GHCLI_PHASE_SENDING;
-  const GHCLI_Result begun = ghcli_link_begin(l, &r->stream, &HANDLER, r, &r->ask);
+  const GHCLI_Result begun = ghcli_link_begin(l, &r->stream, &HANDLER, r, &q);
   if (begun != GHCLI_OK) {
     note(r, l);
     r->link = NULL;
@@ -797,6 +1291,16 @@ GHCLI_Result ghcli_request_consume(GHCLI_Request * r, size_t len) {
   if (r->ended) {
     return GHCLI_OK;
   }
+  if (r->decoder != NULL) {
+    if (len > r->unread) {
+      return GHCLI_ERR_INVALID;
+    }
+    enter(r);
+    r->unread -= len;
+    pump(r);
+    leave(r);
+    return GHCLI_OK;
+  }
   if (r->stream.engine == NULL) {
     return len == 0 ? GHCLI_OK : GHCLI_ERR_INVALID;
   }
@@ -832,9 +1336,9 @@ static const char * put(Block * b, const void * data, size_t len) {
   return to;
 }
 
-static int is_user_agent(const GHCLI_Field * f) {
-  static const char name[] = "user-agent";
-  if (f->name == NULL || f->name_len != sizeof name - 1) {
+// Whether a field has the name @p name, which is in lower case.
+static int is_named(const GHCLI_Field * f, const char * name) {
+  if (f->name_len != strlen(name)) {
     return 0;
   }
   for (size_t i = 0; i < f->name_len; i++) {
@@ -852,12 +1356,18 @@ static void fill(GHCLI_Request * r, const GHCLI_RequestOptions * o, Block * b) {
   // The fields come first, where the block is aligned for them.
   size_t count = o->field_count;
   int own = c->user_agent[0] != '\0';
+  int decode = !o->as_sent;
+  r->own_answer = 0;
   for (size_t i = 0; i < o->field_count; i++) {
-    own = own && !is_user_agent(&o->fields[i]);
+    own = own && !is_named(&o->fields[i], "user-agent");
+    decode = decode && !is_named(&o->fields[i], "accept-encoding") &&
+        !is_named(&o->fields[i], "range");
+    r->own_answer = r->own_answer || is_named(&o->fields[i], "authorization");
   }
-  count += own ? 1 : 0;
+  r->decode = decode;
+  count += (own ? 1 : 0) + (decode ? 1 : 0);
   GHCLI_EngineField * fields = (GHCLI_EngineField *)(void *)b->base;
-  b->at += count * sizeof *fields;
+  b->at += (count + 1) * sizeof *fields; // and one for `Authorization`
   for (size_t i = 0; i < o->field_count; i++) {
     const GHCLI_Field * f = &o->fields[i];
     const char * name = put(b, f->name, f->name_len);
@@ -868,31 +1378,18 @@ static void fill(GHCLI_Request * r, const GHCLI_RequestOptions * o, Block * b) {
     }
   }
   if (own && fields != NULL) {
-    fields[count - 1] = (GHCLI_EngineField){
+    fields[o->field_count] = (GHCLI_EngineField){
         "User-Agent", 10, c->user_agent, strlen(c->user_agent), 0};
   }
-  q->fields = count ? fields : NULL;
+  if (decode && fields != NULL) {
+    fields[count - 1] = (GHCLI_EngineField){"Accept-Encoding", 15, GHCLI_ACCEPT_ENCODING,
+        sizeof GHCLI_ACCEPT_ENCODING - 1, 0};
+  }
+  q->fields = fields;
   q->field_count = count;
   const char * method = o->method ? o->method : "GET";
   q->method_len = strlen(method);
-  q->method = put(b, method, q->method_len);
-  q->scheme = r->url->scheme == GHCLI_SCHEME_HTTPS ? "https" : "http";
-  size_t host = 0;
-  (void)ghcli_url_write_host(r->url, NULL, 0, &host);
-  char * authority = (char *)(uintptr_t)put(b, "", 0);
-  if (authority != NULL) {
-    (void)ghcli_url_write_host(r->url, authority, host + 1, NULL);
-  }
-  b->at += host + 1;
-  q->authority = authority;
-  q->authority_len = host;
-  q->target = put(b, r->url->path, r->url->path_len);
-  q->target_len = r->url->path_len;
-  if (r->url->query != NULL) {
-    (void)put(b, "?", 1);
-    (void)put(b, r->url->query, r->url->query_len);
-    q->target_len += 1 + r->url->query_len;
-  }
+  q->method = put(b, method, q->method_len + 1); // with its zero, for on_redirect
   if (o->content_kind == GHCLI_CONTENT_BYTES) {
     r->body_len = (size_t)o->content_length;
     r->body = (const uint8_t *)put(b, o->content, r->body_len);
@@ -927,9 +1424,12 @@ static int options_are_whole(const GHCLI_RequestOptions * o) {
 
 static GHCLI_Result prepare(GHCLI_Request * r, const GHCLI_RequestOptions * o) {
   GHCLI_Client * c = r->client;
-  // The same place without its fragment (RFC 3986 section 5.2.2).
-  GHCLI_Result result = ghcli_url_resolve(
-      o->url, "", 0, GHCLI_REFERENCE_STRICT, c->alloc, &r->url);
+  GHCLI_Url * url = NULL;
+  GHCLI_Result result =
+      ghcli_redirect_with_fragment(o->url, o->url, c->alloc, &url);
+  if (result == GHCLI_OK && (result = set_place(r, url)) != GHCLI_OK) {
+    ghcli_url_free(url);
+  }
   if (result != GHCLI_OK) {
     return result;
   }
@@ -954,7 +1454,8 @@ static GHCLI_Result prepare(GHCLI_Request * r, const GHCLI_RequestOptions * o) {
       o->content_kind == GHCLI_CONTENT_STREAMED;
   r->idempotent =
       o->idempotent || ghcli_method_is_idempotent(q->method, q->method_len);
-  r->route = (GHCLI_Route){r->url, r->ruled ? &r->rule : NULL, r->protocol};
+  r->route.rule = r->ruled ? &r->rule : NULL;
+  r->route.protocol = r->protocol;
   // A tunnel is not an exchange, and HTTP/1.1's engine refuses it too.
   const int tunnel = q->method_len == 7 && memcmp(q->method, "CONNECT", 7) == 0;
   return tunnel || !ghcli_engine_request_is_good(q) ? GHCLI_ERR_INVALID : GHCLI_OK;
@@ -972,7 +1473,10 @@ GHCLI_Result ghcli_request_create(GHCLI_Client * client,
   if (options->request_ms != 0) {
     timeouts.request_ms = options->request_ms;
   }
-  if (ghcli_timeouts_validate(&timeouts, NULL) != GHCLI_OK) {
+  const GHCLI_RedirectPolicy * rules =
+      options->redirect ? options->redirect : &client->redirect;
+  if (ghcli_timeouts_validate(&timeouts, NULL) != GHCLI_OK ||
+      ghcli_redirect_policy_validate(rules, NULL) != GHCLI_OK) {
     return GHCLI_ERR_INVALID;
   }
   GHCLI_Request * r = gcu_allocator_calloc(client->alloc, 1, sizeof *r);
@@ -991,6 +1495,9 @@ GHCLI_Result ghcli_request_create(GHCLI_Client * client,
   r->user = options->user;
   r->request_ms = timeouts.request_ms;
   r->once = options->once != 0;
+  r->redirect = *rules;
+  r->credentials = ghcli_credentials_ref(
+      options->credentials ? options->credentials : client->credentials);
   r->protocol =
       options->protocol != GHCLI_PROTOCOL_ANY ? options->protocol : client->protocol;
   r->retry_at = GHCLI_NO_DEADLINE;

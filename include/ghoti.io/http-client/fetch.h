@@ -31,6 +31,7 @@
 
 #include <ghoti.io/http-client/core.h>
 #include <ghoti.io/http-client/request.h>
+#include <ghoti.io/http-client/url.h>
 
 #include <ghoti.io/cutil/loop.h>
 #include <ghoti.io/http/headers.h>
@@ -45,7 +46,9 @@ extern "C" {
 /** @brief What ghcli_fetch() got. Everything is valid during the call only. */
 typedef struct GHCLI_Fetched {
   GHCLI_End end; ///< How it ended. Only with ::GHCLI_OK is the rest whole.
+  const GHCLI_Url * url; ///< Where it came from: another than was asked, after a redirect.
   int status;    ///< The status code; 0 when no final head came.
+  int decoded;   ///< As ::GHCLI_Head.decoded.
   const GHTTP_Headers * fields;   ///< The final head's fields; NULL without one.
   const GHTTP_Headers * trailers; ///< The trailers; NULL without any.
   const uint8_t * content;        ///< The content; never NULL.

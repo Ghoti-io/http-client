@@ -55,6 +55,7 @@ typedef struct GHCLI_Route {
   const GHCLI_Url * url;
   const GNIO_AddressRule * rule; ///< NULL for none.
   GHCLI_Protocol protocol; ///< Never ::GHCLI_PROTOCOL_ANY for an `http:` URL.
+  int anonymous; ///< No certificate of the client's: another origin sent it here.
 } GHCLI_Route;
 
 /**
@@ -151,6 +152,12 @@ void ghcli_link_done(GHCLI_Link * link);
 
 /** A response says how long the server keeps the connection. */
 void ghcli_link_heard(GHCLI_Link * link, const GHTTP_Headers * fields);
+
+/** Give back a place on it that the pool gave, without a request. */
+void ghcli_link_decline(GHCLI_Link * link);
+
+/** Whether a name is this machine, and dialed as that without being looked up. */
+int ghcli_link_is_localhost(const GHCLI_Url * url);
 
 #ifdef __cplusplus
 }

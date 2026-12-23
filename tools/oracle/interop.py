@@ -32,6 +32,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 
 HERE = pathlib.Path(__file__).resolve().parent
 ENGINE = os.environ.get("GHCLI_CONTAINER") or (
@@ -134,7 +135,7 @@ def wait_for(port, name):
     raise Failure("%s did not start" % name)
 
 
-PLAIN = ["nginx", "apache2", "go", "http-server"]
+PLAIN = ["nginx", "apache2", "go", "go/other", "caddy", "httpbin", "http-server"]
 # HTTP/2: the environment's name for the port. All but the last over TLS.
 H2 = {"nginx/h2": "NGINX_H2_PORT", "apache2/h2": "APACHE_H2_PORT", "go/h2": "GO_H2_PORT",
       "nghttpd/h2": "NGHTTPD_PORT", "nghttpd/plain": "NGHTTPD_PLAIN_PORT"}
@@ -262,8 +263,9 @@ def cases(big):
          dict(whole, status="204", **none)),
         ("nginx", "a range", ["--field", "Range", "bytes=8-15", "GET", "@/big.bin"],
          dict(whole, status="206", **content(b"0000001\n"))),
-        ("nginx", "a redirect is a response", ["GET", "@/moved"],
-         dict(whole, status="302")),
+        ("nginx", "a redirect is a response", ["--redirects", "0", "GET", "@/moved"],
+         dict(whole, status="302", redirects="0")),
+        ("nginx", "a redirect is followed", ["GET", "@/moved"], dict(small, redirects="1")),
         ("nginx", "content that ends with the connection", ["GET", "@/close.shtml"],
          dict(ok, **content(b"GET ends with the connection\n"))),
         ("nginx", "an upload refused by its length", sent + ["POST", "@/small.txt"],
@@ -328,7 +330,133 @@ def cases(big):
     ]
 
 
-SAYS = {"nginx": "nginx/", "apache2": "Apache/", "go": "go1.", "nghttpd": "nghttpd"}
+def content_cases(big):
+    """Codings, and servers that want to know who asks."""
+    ok = {"cause": "none", "processed": "2", "status": "200"}
+    small = dict(ok, **content(b"hello\n"))
+    coded = dict(ok, decoded="1", **content(big))
+    me = ["--user", "a", "b"]
+    out = []
+    for peer, path in (("nginx", "gz"), ("nginx", "br"), ("nginx/h2", "gz"),
+                       ("caddy", "gz"), ("caddy", "zs")):
+        ca = ["--ca", "/certs/root.der"] if peer == "nginx/h2" else []
+        page = "@/%s/big.txt" % path
+        out += [(peer, "coded, " + path, ca + ["GET", page], coded),
+                (peer, "coded, %s, on a connection that is kept" % path,
+                 ca + ["--times", "3", "GET", page], dict(coded, same="3", reused="2")),
+                (peer, "not coded, " + path, ca + ["--as-sent", "GET", page],
+                 dict(coded, decoded="0")),
+                (peer, "HEAD of what is coded, " + path, ca + ["HEAD", page],
+                 dict(ok, decoded="0", **content(b"")))]
+    for path in ("deflate", "gzip", "brotli"):
+        out.append(("httpbin", "coded, " + path, ["GET", "@/" + path],
+                    dict(ok, decoded="1", text="{")))
+    for peer, page in (("nginx", "@/private/small.txt"), ("nginx/h2", "@/private/small.txt"),
+                       ("apache2", "@/basic/small.txt"), ("caddy", "@/private/small.txt")):
+        ca = ["--ca", "/certs/root.der"] if peer == "nginx/h2" else []
+        out += [(peer, "Basic", ca + me + ["GET", page], dict(small, auth="basic", attempts="2")),
+                (peer, "Basic, unasked", ca + me + ["--ahead", "GET", page],
+                 dict(small, auth="basic", attempts="1")),
+                (peer, "Basic, a wrong password", ca + ["--user", "a", "c", "GET", page],
+                 dict(ok, status="401", auth="basic", attempts="2")),
+                (peer, "nobody", ca + ["GET", page],
+                 dict(ok, status="401", auth="none", attempts="1"))]
+    digest = me + ["--old-digest"]
+    page = ["GET", "@/digest/small.txt?q=a%20b"]
+    out += [("apache2", "Digest, MD5", digest + page, dict(small, auth="digest", attempts="2")),
+            ("apache2", "Digest, MD5, 5 times", digest + ["--times", "5"] + page,
+             dict(small, same="5", reused="5", auth="digest")),
+            ("apache2", "Digest, MD5, not allowed", me + page,
+             dict(ok, status="401", auth="none", attempts="1")),
+            ("apache2", "Digest, a wrong password",
+             ["--user", "a", "c", "--old-digest"] + page,
+             dict(ok, status="401", auth="digest", attempts="2")),
+            ("apache2", "Digest, a nonce for a second",
+             digest + ["--times", "3", "--pause", "2100", "2100", "GET", "@/aging/small.txt"],
+             dict(small, same="3", auth="digest", attempts="2"))]
+    for qop in ("auth", "auth-int"):
+        for hash_ in ("SHA-256", "MD5"):
+            out.append(("httpbin", "Digest, %s, %s" % (hash_, qop),
+                        digest + ["GET", "@/digest-auth/%s/a/b/%s" % (qop, hash_)],
+                        dict(ok, auth="digest", attempts="2")))
+    return out
+
+
+def redirect_cases(port, other):
+    """(name, method, fields, URL, what our request arrived as, and curl's where it differs)."""
+    here, there = ("http://127.0.0.1:%d" % p for p in (port, other))
+
+    def to(status, url, base=here):
+        return "%s/to?status=%d&u=%s" % (base, status, urllib.parse.quote(url, safe=""))
+
+    def said(method, path="/said", mine=False, body="", kind=""):
+        return '%s %s auth="%s" cookie="%s" referer="%s" type="%s" content="%s"' % (
+            method, path, *(("Mine x", "c=1", "http://r.example/") if mine else ("", "", "")),
+            kind, body)
+    mine = [("Authorization", "Mine x"), ("Cookie", "c=1"), ("Referer", "http://r.example/")]
+    form = [("Content-Type", "text/x-order")]
+    posted = {"body": "order", "kind": "text/x-order"}
+    out = []
+    for status in (301, 302, 303, 307, 308):
+        out.append(("GET, %d" % status, "GET", [], to(status, "/said"), said("GET"), None))
+        out.append(("HEAD, %d" % status, "HEAD", [], to(status, "/said"), "", None))
+        again = status in (307, 308)
+        # The new request has no content, so nothing says of which type it is (RFC 9110
+        # section 15.4); curl keeps a field it was given.
+        out.append(("POST, %d" % status, "POST", form, to(status, "/said"),
+                    said("POST", **posted) if again else said("GET"),
+                    None if again else said("GET", kind="text/x-order")))
+    # Section 15.4 of RFC 9110: what is for one origin is not for another. curl keeps a
+    # Referer it was given.
+    kept = said("GET").replace('referer=""', 'referer="http://r.example/"')
+    out += [("fields, the same origin", "GET", mine, to(307, here + "/said"),
+             said("GET", mine=True), None),
+            ("fields, another port", "GET", mine, to(307, there + "/said"), said("GET"), kept),
+            # What another origin sent back may be led there by it. curl gives it again.
+            ("fields, another port and back", "GET", mine,
+             to(307, to(307, here + "/said", there)), said("GET"), said("GET", mine=True)),
+            ("a relative place", "GET", [], here + "/dir/../to?status=302&u=dir/./said%3Fa%3Db",
+             said("GET", "/dir/said?a=b"), None),
+            ("a query alone", "GET", [], here + "/said?a=1", said("GET", "/said?a=1"), None),
+            # As the URL standard of browsers has it; curl writes a form's +.
+            ("a space in it", "GET", [], to(302, "/said?a b"), said("GET", "/said?a%20b"),
+             said("GET", "/said?a+b")),
+            ("two in a row", "GET", [], to(301, to(308, "/said")), said("GET"), None)]
+    url = here + "/said"
+    for _ in range(11):
+        url = to(302, url)
+    # The last response is what there is; curl says that it is too many.
+    out.append(("eleven in a row", "GET", [], url, "", None))
+    return out
+
+
+def follow(box, servers, port, other):
+    """Our redirects beside curl's. Returns how many there were, and how many were wrong."""
+    failed = 0
+    table = redirect_cases(port, other)
+    for name, method, fields, url, wanted, theirs in table:
+        body = method == "POST"
+        got = dict(p.split("=", 1) for p in run(
+            "exec", box, ARGS.ask, *[x for f in fields for x in ("--field", *f)],
+            *(["--bytes", "order"] if body else []), method, url
+        ).decode().rstrip("\n").split("\t"))
+        curl = run("exec", servers, "curl", "-s", "-L", "--max-redirs", "10",
+                   *[x for f in fields for x in ("-H", "%s: %s" % f)],
+                   *(["--data-binary", "order"] if body else ["-I", "-o", "/dev/null"]
+                     if method == "HEAD" else []), url, check=False).decode()
+        wrong = []
+        if got["text"] != wanted or got["cause"] != "none":
+            wrong.append("ours is %r" % got["text"])
+        if curl != (wanted if theirs is None else theirs):
+            wrong.append("curl's is %r" % curl)
+        failed += bool(wrong)
+        print("interop: redirect: %s: %s" % (
+            name, "; ".join(wrong) + ", not %r" % wanted if wrong
+            else "ok" if theirs is None else "ok, and curl differs as written"))
+    return len(table), failed
+
+
+SAYS = {"caddy": "Caddy", "httpbin": "gunicorn", "nginx": "nginx/", "apache2": "Apache/", "go": "go1.", "nghttpd": "nghttpd"}
 
 
 def ask(box, peer, args, port):
@@ -356,6 +484,9 @@ def main():
         servers = [start("-e", "NGINX_PORT=%d" % ports["nginx"],
                          "-e", "APACHE_PORT=%d" % ports["apache2"],
                          "-e", "GO_PORT=%d" % ports["go"],
+                         "-e", "GO_OTHER_PORT=%d" % ports["go/other"],
+                         "-e", "CADDY_PORT=%d" % ports["caddy"],
+                         "-e", "HTTPBIN_PORT=%d" % ports["httpbin"],
                          *[x for name, env in H2.items()
                            for x in ("-e", "%s=%d" % (env, ports[name]))],
                          "-e", "TLS_SERVERS=" + " ".join(
@@ -368,7 +499,9 @@ def main():
         box = start(*mounts, "-v", ARGS.certs + ":/certs:ro", BUILD_IMAGE, "sleep", LIFETIME)
         for name, port in ports.items():
             wait_for(port, name)
-        table = cases(big) + h2_cases(big) + tls_cases()
+        table = cases(big) + h2_cases(big) + tls_cases() + content_cases(big)
+        table.append(("go/other", "it is there", ["GET", "@/hints"], {"status": "200"}))
+        done, failed = follow(box, servers[0], ports["go"], ports["go/other"])
         for peer, name, args, wanted in table:
             done += 1
             got = ask(box, peer, args, ports[peer])

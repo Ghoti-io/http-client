@@ -51,7 +51,9 @@
       1, UINT64_MAX, 1) \
   X(7, max_stream_buffered_bytes, GHCLI_DEFAULT_MAX_STREAM_BUFFERED_BYTES, \
       1, INT32_MAX, 0) \
-  X(8, max_memory_bytes, GHCLI_DEFAULT_MAX_MEMORY_BYTES, \
+  X(8, max_decoded_ratio, GHCLI_DEFAULT_MAX_DECODED_RATIO, \
+      1, UINT64_MAX, 1) \
+  X(9, max_memory_bytes, GHCLI_DEFAULT_MAX_MEMORY_BYTES, \
       1, UINT64_MAX - 1, 0)
 
 #define TIMEOUTS_FIELDS(X) \

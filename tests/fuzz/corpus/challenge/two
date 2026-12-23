@@ -1,0 +1,1 @@
+Negotiate, Digest realm="r", nonce="n", qop="auth, auth-int", algorithm=SHA-256, Basic realm=r

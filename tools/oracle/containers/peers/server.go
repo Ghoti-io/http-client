@@ -56,10 +56,29 @@ func main() {
 		w.(http.Flusher).Flush()
 		panic(http.ErrAbortHandler)
 	})
+	// A redirect to `u` with `status`.
+	mux.HandleFunc("/to", func(w http.ResponseWriter, r *http.Request) {
+		status, _ := strconv.Atoi(r.URL.Query().Get("status"))
+		w.Header().Set("Location", r.URL.Query().Get("u"))
+		w.WriteHeader(status)
+	})
+	// How a request arrived.
+	said := func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		h := r.Header
+		fmt.Fprintf(w, "%s %s auth=%q cookie=%q referer=%q type=%q content=%q", r.Method, r.URL.RequestURI(),
+			h.Get("Authorization"), h.Get("Cookie"), h.Get("Referer"), h.Get("Content-Type"), body)
+	}
+	mux.HandleFunc("/said", said)
+	mux.HandleFunc("/dir/said", said)
 	named := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Server", runtime.Version())
 		mux.ServeHTTP(w, r)
 	})
+	go func() {
+		fmt.Fprintln(os.Stderr, http.ListenAndServe("127.0.0.1:"+os.Args[5], named))
+		os.Exit(1)
+	}()
 	go func() {
 		fmt.Fprintln(os.Stderr, http.ListenAndServeTLS(
 			"127.0.0.1:"+os.Args[2], os.Args[3], os.Args[4], named))

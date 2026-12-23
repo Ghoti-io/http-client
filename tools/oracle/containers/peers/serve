@@ -1,7 +1,8 @@
 #!/bin/sh
 # Start nginx, Apache httpd and the Go server on 127.0.0.1, at the ports NGINX_PORT,
 # APACHE_PORT and GO_PORT, and with HTTP/2 over TLS at NGINX_H2_PORT, APACHE_H2_PORT and
-# GO_H2_PORT; nghttpd over TLS at NGHTTPD_PORT and without at NGHTTPD_PLAIN_PORT; and a TLS
+# GO_H2_PORT; Caddy at CADDY_PORT, httpbin at HTTPBIN_PORT, and the Go server once more, as
+# another origin, at GO_OTHER_PORT; nghttpd over TLS at NGHTTPD_PORT and without at NGHTTPD_PLAIN_PORT; and a TLS
 # server for each word of TLS_SERVERS; and stay until told to stop. With --versions, print what each says it is instead.
 #
 # A word is PROGRAM/CERTIFICATE[+12][+asks]:PORT. PROGRAM is openssl or gnutls, CERTIFICATE a
@@ -14,7 +15,9 @@ if [ "${1:-}" = --versions ]; then
   printf 'nghttp2-server\t%s\n' "$(dpkg-query -W -f '${Version}' nghttp2-server)"
   printf 'go\t%s\n' "$(goserver --version)"
   printf 'openssl\t%s\n' "$(dpkg-query -W -f '${Version}' openssl)"
-  printf 'gnutls-bin\t%s\n' "$(dpkg-query -W -f '${Version}' gnutls-bin)"
+  for p in gnutls-bin libnginx-mod-http-brotli-filter caddy python3-httpbin curl; do
+    printf '%s\t%s\n' "$p" "$(dpkg-query -W -f '${Version}' "$p")"
+  done
   exit 0
 fi
 W=/tmp/peers
@@ -27,6 +30,10 @@ chmod 755 $W && chmod 644 $W/server.key
 # 5 MiB that repeats at no power of two, as interop.py makes it too.
 awk 'BEGIN { for (i = 0; i < 5242880 / 8; i++) printf "%07d\n", i % 9999991 }' \
   > $W/files/big.bin
+cp $W/files/big.bin $W/files/big.txt
+# Who may ask, for each kind of server: a, with the password b.
+printf 'a:%s\n' "$(openssl passwd -apr1 b)" > $W/passwords
+printf 'a:r:%s\n' "$(printf 'a:r:b' | openssl md5 -r | cut -d ' ' -f 1)" > $W/digests
 printf '<!--#echo var="request_method" --> ends with the connection\n' > $W/files/close.shtml
 cat > $W/cgi/echo <<'CGI'
 #!/bin/sh
@@ -40,6 +47,7 @@ rm "$F"
 CGI
 chmod 755 $W/cgi/echo
 cat > $W/nginx.conf <<NGINX
+load_module /usr/lib/nginx/modules/ngx_http_brotli_filter_module.so;
 daemon off;
 pid $W/nginx/pid;
 error_log stderr;
@@ -60,6 +68,9 @@ http {
     location /few/ { alias $W/files/; keepalive_requests 7; }
     location /brief/ { alias $W/files/; keepalive_timeout 100ms; }
     location /moved { return 302 /small.txt; }
+    location /gz/ { alias $W/files/; gzip on; gzip_types *; }
+    location /br/ { alias $W/files/; brotli on; brotli_types *; }
+    location /private/ { alias $W/files/; auth_basic r; auth_basic_user_file $W/passwords; }
     location /close.shtml { ssi on; ssi_types *; chunked_transfer_encoding off; }
   }
   server {
@@ -72,9 +83,12 @@ http {
     client_max_body_size 1k;
     location /nothing { return 204; }
     location /few/ { alias $W/files/; keepalive_requests 7; }
+    location /gz/ { alias $W/files/; gzip on; gzip_types *; }
+    location /private/ { alias $W/files/; auth_basic r; auth_basic_user_file $W/passwords; }
   }
 }
 NGINX
+# Digest's settings are whole in each section: httpd does not join them from two.
 cat > $W/apache.conf <<APACHE
 ServerRoot $W
 ServerName localhost
@@ -83,6 +97,11 @@ Listen 127.0.0.1:$APACHE_PORT
 ErrorLog /dev/stderr
 LoadModule mpm_event_module /usr/lib/apache2/modules/mod_mpm_event.so
 LoadModule authz_core_module /usr/lib/apache2/modules/mod_authz_core.so
+LoadModule authn_core_module /usr/lib/apache2/modules/mod_authn_core.so
+LoadModule authn_file_module /usr/lib/apache2/modules/mod_authn_file.so
+LoadModule authz_user_module /usr/lib/apache2/modules/mod_authz_user.so
+LoadModule auth_basic_module /usr/lib/apache2/modules/mod_auth_basic.so
+LoadModule auth_digest_module /usr/lib/apache2/modules/mod_auth_digest.so
 LoadModule alias_module /usr/lib/apache2/modules/mod_alias.so
 LoadModule cgid_module /usr/lib/apache2/modules/mod_cgid.so
 LoadModule ssl_module /usr/lib/apache2/modules/mod_ssl.so
@@ -97,13 +116,63 @@ Listen 127.0.0.1:$APACHE_H2_PORT
 ScriptSock $W/cgid.sock
 DocumentRoot $W/files
 ScriptAlias /cgi/ $W/cgi/
+Alias /basic/ $W/files/
+Alias /digest/ $W/files/
+Alias /aging/ $W/files/
 <Directory $W>
   Require all granted
 </Directory>
+<Location /basic/>
+  AuthType Basic
+  AuthName r
+  AuthUserFile $W/passwords
+  Require valid-user
+</Location>
+<Location /digest/>
+  AuthType Digest
+  AuthName r
+  AuthDigestProvider file
+  AuthUserFile $W/digests
+  Require valid-user
+</Location>
+<Location /aging/>
+  AuthType Digest
+  AuthName r
+  AuthDigestProvider file
+  AuthUserFile $W/digests
+  AuthDigestNonceLifetime 1
+  Require valid-user
+</Location>
 APACHE
+cat > $W/Caddyfile <<CADDY
+{
+  admin off
+  auto_https off
+}
+http://127.0.0.1:$CADDY_PORT {
+  root * $W/files
+  handle_path /gz/* {
+    encode gzip
+    file_server
+  }
+  handle_path /zs/* {
+    encode zstd
+    file_server
+  }
+  handle_path /private/* {
+    basicauth {
+      a $(caddy hash-password --plaintext b | base64 -w 0)
+    }
+    file_server
+  }
+  file_server
+}
+CADDY
 nginx -c $W/nginx.conf &
 apache2 -f $W/apache.conf -DFOREGROUND &
-goserver "$GO_PORT" "$GO_H2_PORT" $W/server.pem $W/server.key &
+goserver "$GO_PORT" "$GO_H2_PORT" $W/server.pem $W/server.key "$GO_OTHER_PORT" &
+HOME=$W caddy run --config $W/Caddyfile --adapter caddyfile &
+(cd $W && exec gunicorn3 --bind "127.0.0.1:$HTTPBIN_PORT" --worker-tmp-dir $W httpbin:app) &
 nghttpd -a 127.0.0.1 -d $W/files --echo-upload "$NGHTTPD_PORT" $W/server.key $W/server.pem &
 nghttpd -a 127.0.0.1 -d $W/files --echo-upload --no-tls "$NGHTTPD_PLAIN_PORT" &
 openssl x509 -inform der -in /certs/root.der -out $W/root.pem

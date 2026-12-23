@@ -45,6 +45,7 @@ typedef struct Fetch {
   size_t len;
   uint8_t * content;
   int status;
+  int decoded;
   GHTTP_Headers * fields;
   GHTTP_Headers * trailers;
 } Fetch;
@@ -87,6 +88,7 @@ static void on_head(void * user, GHCLI_Request * request, const GHCLI_Head * hea
     return;
   }
   f->status = head->status;
+  f->decoded = head->decoded;
 }
 
 static void on_trailers(
@@ -125,7 +127,9 @@ static void on_content(
 static void on_end(void * user, GHCLI_Request * request, const GHCLI_End * end) {
   Fetch * f = user;
   const GHCLI_Fetched got = {.end = *end,
+      .url = ghcli_request_url(request),
       .status = f->status,
+      .decoded = f->decoded,
       .fields = f->fields,
       .trailers = f->trailers,
       .content = f->content ? f->content : (const uint8_t *)"",

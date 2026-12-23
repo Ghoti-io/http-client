@@ -445,7 +445,7 @@ TEST(ClientH2, ARenegotiationEndsTheConnection) {
     struct Asker {
       GHCLI_Route route;
       GNIO_PoolPlace * place;
-    } asker = {{u.u, nullptr, p}, nullptr};
+    } asker = {{u.u, nullptr, p, 0}, nullptr};
     GNIO_PoolWait * wait = nullptr;
     ASSERT_EQ(ghcli_lane_acquire(c.c, site.loop.gcu, &asker.route, GNIO_POOL_ANY,
                   [](void * user, GNIO_PoolWait *, GNIO_PoolOutcome, GNIO_PoolPlace * place,

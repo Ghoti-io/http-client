@@ -34,6 +34,8 @@
 
 #include <string.h>
 
+#include "../auth/auth.h"
+#include "../decode/decode.h"
 #include "internal.h"
 #include "link.h"
 
@@ -52,6 +54,7 @@ void ghcli_client_config_default(GHCLI_ClientConfig * config) {
     ghcli_limits_default(&config->limits);
     ghcli_timeouts_default(&config->timeouts);
     ghcli_retry_policy_default(&config->retry);
+    ghcli_redirect_policy_default(&config->redirect);
     ghcli_tls_settings_default(&config->tls);
     config->protocol = GHCLI_PROTOCOL_ANY;
   }
@@ -70,6 +73,19 @@ static int take_apart(GHCLI_Client * c) {
   }
   c->tls = NULL;
   ghcli_origins_clear(c);
+  ghcli_credentials_release(c->credentials);
+  c->credentials = NULL;
+  while (c->cleartext_count > 0) {
+    ghcli_url_free(c->cleartext[--c->cleartext_count]);
+  }
+  if (c->cleartext != NULL) {
+    gcu_allocator_free(c->alloc, c->cleartext);
+    c->cleartext = NULL;
+  }
+  if (c->codings != NULL) {
+    gcomp_registry_destroy(c->codings);
+    c->codings = NULL;
+  }
   if (gnio_pool_total_destroy(c->total) != GNIO_OK) {
     return 0;
   }
@@ -105,6 +121,40 @@ static GHCLI_Result make_dialer(GHCLI_Client * c, const GHCLI_ClientConfig * con
                                   : GHCLI_ERR_INTERNAL;
 }
 
+static GHCLI_Result make_cleartext(
+    GHCLI_Client * c, const GHCLI_ClientConfig * config, const char ** why) {
+  const size_t count = config->cleartext_origin_count;
+  if (count == 0) {
+    return GHCLI_OK;
+  }
+  if (config->cleartext_origins == NULL || count > SIZE_MAX / sizeof *c->cleartext) {
+    *why = "cleartext_origins is missing";
+    return GHCLI_ERR_INVALID;
+  }
+  c->cleartext = gcu_allocator_calloc(c->alloc, count, sizeof *c->cleartext);
+  if (c->cleartext == NULL) {
+    return GHCLI_ERR_OOM;
+  }
+  for (size_t i = 0; i < count; i++) {
+    const char * text = config->cleartext_origins[i];
+    GHCLI_Url * u = NULL;
+    const GHCLI_Result r = text == NULL
+        ? GHCLI_ERR_INVALID
+        : ghcli_url_parse(text, strlen(text), c->alloc, &u);
+    if (r == GHCLI_ERR_OOM) {
+      return r;
+    }
+    if (r == GHCLI_OK) {
+      c->cleartext[c->cleartext_count++] = u;
+    }
+    if (r != GHCLI_OK || u->scheme != GHCLI_SCHEME_HTTP) {
+      *why = "cleartext_origins has something that is no http: URL";
+      return GHCLI_ERR_INVALID;
+    }
+  }
+  return GHCLI_OK;
+}
+
 static GHCLI_Result make_tls(
     GHCLI_Client * c, const GHCLI_ClientConfig * config, const char ** why) {
   const GHCLI_TlsMaking with = {.base = c->base,
@@ -129,7 +179,8 @@ GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
   if (out_client == NULL ||
       ghcli_limits_validate(&config->limits, why) != GHCLI_OK ||
       ghcli_timeouts_validate(&config->timeouts, why) != GHCLI_OK ||
-      ghcli_retry_policy_validate(&config->retry, why) != GHCLI_OK) {
+      ghcli_retry_policy_validate(&config->retry, why) != GHCLI_OK ||
+      ghcli_redirect_policy_validate(&config->redirect, why) != GHCLI_OK) {
     return GHCLI_ERR_INVALID;
   }
   if ((unsigned)config->protocol > GHCLI_PROTOCOL_HTTP2) {
@@ -156,11 +207,13 @@ GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
   c->limits = config->limits;
   c->timeouts = config->timeouts;
   c->retry = config->retry;
+  c->redirect = config->redirect;
   c->protocol = config->protocol;
   if (config->address_rule != NULL) {
     c->ruled = 1;
     c->rule = *config->address_rule;
   }
+  c->credentials = ghcli_credentials_ref(config->credentials);
   c->allow = config->allow;
   c->allow_user = config->allow_user;
   GHCLI_Result result = GHCLI_ERR_OOM;
@@ -172,6 +225,12 @@ GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
             (size_t)c->limits.max_waiting, &c->total) == GNIO_OK) {
       memcpy(c->user_agent, agent, agent_len + 1);
       result = make_dialer(c, config);
+    }
+    if (result == GHCLI_OK) {
+      result = ghcli_codings_create(c->alloc, &c->codings);
+    }
+    if (result == GHCLI_OK) {
+      result = make_cleartext(c, config, why);
     }
     if (result == GHCLI_OK) {
       result = make_tls(c, config, why);

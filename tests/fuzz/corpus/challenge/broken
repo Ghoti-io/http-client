@@ -1,0 +1,2 @@
+Basic realm="open
+Bearer scope="a b", error=invalid_token
