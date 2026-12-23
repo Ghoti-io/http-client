@@ -9,6 +9,7 @@
 
 #include "counting_allocator.h"
 #include "scripted_engine.h"
+#include "told.h"
 
 #include <cstring>
 #include <functional>
@@ -22,82 +23,10 @@ namespace {
 
 using scripted::End;
 using scripted::Script;
-
-/** A request in progress and what was reported of it. The stream is memory of its
- *  own, freed at the end, so that a use after it is one a sanitizer sees. */
-struct Told {
-  GHCLI_EngineStream * stream = nullptr;
-  std::string log;
-  GHCLI_EngineEnd end = {};
-  int ends = 0;
-  std::function<void()> on_head, on_content, on_room, on_end;
-
-  Told() { stream = new GHCLI_EngineStream(); }
-  Told(const Told &) = delete;
-  Told & operator=(const Told &) = delete;
-  ~Told() {
-    // The engine outlives it, and must not keep a pointer to it.
-    if (stream != nullptr && stream->engine != nullptr) {
-      ghcli_engine_cancel(stream, stream->engine->now_ms);
-    }
-    delete stream;
-  }
-};
-
-const GHCLI_EngineHandler kHandler = {
-    [](void * user, const GHCLI_EngineHead * head) {
-      static_cast<Told *>(user)->log +=
-          "interim:" + std::to_string(head->status) + " ";
-    },
-    [](void * user, const GHCLI_EngineHead * head) {
-      Told * t = static_cast<Told *>(user);
-      t->log += "head:" + std::to_string(head->status) + " ";
-      scripted::Run(t->on_head);
-    },
-    [](void * user, const uint8_t * data, size_t len) {
-      Told * t = static_cast<Told *>(user);
-      t->log +=
-          "content:" + std::string(reinterpret_cast<const char *>(data), len) + " ";
-      scripted::Run(t->on_content);
-    },
-    [](void * user, const GHTTP_Headers *) {
-      static_cast<Told *>(user)->log += "trailers ";
-    },
-    [](void * user) {
-      Told * t = static_cast<Told *>(user);
-      t->log += "room ";
-      scripted::Run(t->on_room);
-    },
-    [](void * user, const GHCLI_EngineEnd * end) {
-      Told * t = static_cast<Told *>(user);
-      t->log += "end ";
-      t->end = *end;
-      t->ends++;
-      delete t->stream;
-      t->stream = nullptr;
-      scripted::Run(t->on_end);
-    }};
-
-GHCLI_EngineRequest Get() {
-  GHCLI_EngineRequest q = {};
-  q.method = "GET";
-  q.method_len = 3;
-  q.scheme = "http";
-  q.authority = "a.example";
-  q.authority_len = 9;
-  q.target = "/";
-  q.target_len = 1;
-  return q;
-}
-
-GHCLI_EngineRequest Post(GHCLI_EngineContent content, uint64_t length = 0) {
-  GHCLI_EngineRequest q = Get();
-  q.method = "POST";
-  q.method_len = 4;
-  q.content = content;
-  q.content_length = length;
-  return q;
-}
+using told::Get;
+using told::kHandler;
+using told::Post;
+using told::Told;
 
 struct EngineTest : ::testing::Test {
   Script script;
@@ -128,11 +57,11 @@ struct EngineTest : ::testing::Test {
     script.on_feed = nullptr;
   }
   static int Interim(GHCLI_EngineStream * s, int status) {
-    const GHCLI_EngineHead head = {1, 1, status, "", 0, nullptr};
+    const GHCLI_EngineHead head = {1, 1, status, "", 0, nullptr, 0};
     return ghcli_engine_report_interim(s, &head);
   }
   static int Head(GHCLI_EngineStream * s, int status) {
-    const GHCLI_EngineHead head = {1, 1, status, "", 0, nullptr};
+    const GHCLI_EngineHead head = {1, 1, status, "", 0, nullptr, 0};
     return ghcli_engine_report_head(s, &head);
   }
   static int Content(GHCLI_EngineStream * s, const std::string & text) {
@@ -214,6 +143,29 @@ TEST_F(EngineTest, AFieldThatSplitsTheHeadOrIsTheLibrarysIsRefused) {
   for (const char * name : {"Hos", "Hosts", "T", "Tea", "X-Host", "Accept"}) {
     EXPECT_EQ(begin(name, "x"), GHCLI_OK) << name;
   }
+}
+
+TEST_F(EngineTest, ATraceCarriesNothingThatShouldNotComeBack) {
+  const auto begin = [&](const char * name, int sensitive,
+                         GHCLI_EngineContent content) {
+    const GHCLI_EngineField f = {name, std::strlen(name), "x", 1, sensitive};
+    GHCLI_EngineRequest q = Get();
+    q.method = "TRACE";
+    q.method_len = 5;
+    q.fields = &f;
+    q.field_count = 1;
+    q.content = content;
+    Told t;
+    return Begin(t, q);
+  };
+  for (const char * name : {"Authorization", "Proxy-Authorization", "cookie"}) {
+    EXPECT_EQ(begin(name, 0, GHCLI_ENGINE_CONTENT_NONE), GHCLI_ERR_INVALID)
+        << name << " [check: engine-trace-secret]";
+  }
+  EXPECT_EQ(begin("X-A", 1, GHCLI_ENGINE_CONTENT_NONE), GHCLI_ERR_INVALID);
+  EXPECT_EQ(begin("X-A", 0, GHCLI_ENGINE_CONTENT_STREAMED), GHCLI_ERR_INVALID)
+      << "[check: engine-trace-content]";
+  EXPECT_EQ(begin("X-A", 0, GHCLI_ENGINE_CONTENT_NONE), GHCLI_OK);
 }
 
 TEST_F(EngineTest, ABeginThatFailsReportsNothingAndLeavesTheStreamFree) {

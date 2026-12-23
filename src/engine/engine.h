@@ -114,6 +114,9 @@ typedef struct GHCLI_EngineHead {
   const char * reason; ///< As received; not zero-ended, never interpreted.
   size_t reason_len;
   const GHTTP_Headers * fields; ///< Valid during the report.
+  /** No more of the request's content is wanted: ghcli_engine_send() refuses it
+   *  from now on. The response still arrives whole. */
+  int content_stopped;
 } GHCLI_EngineHead;
 
 /** @brief Why a request ended without a whole response. */
@@ -246,9 +249,9 @@ typedef struct GHCLI_EngineOps {
   GHCLI_Result (*trailers)(GHCLI_Engine * engine, GHCLI_EngineStream * stream,
       const GHCLI_EngineField * fields, size_t field_count);
   void (*consume)(GHCLI_Engine * engine, GHCLI_EngineStream * stream, size_t n);
-  /** Forget the stream, telling the server where the protocol can. engine.c
-   *  reports the end. */
-  void (*cancel)(GHCLI_Engine * engine, GHCLI_EngineStream * stream);
+  /** Forget the stream, telling the server where the protocol can, and say whether
+   *  the server may have acted on it. engine.c reports the end. */
+  GHCLI_Processed (*cancel)(GHCLI_Engine * engine, GHCLI_EngineStream * stream);
   /** A request can be begun when those in progress have ended. */
   int (*reusable)(const GHCLI_Engine * engine);
   /** Begin nothing more, and close when the streams have ended. */
@@ -288,6 +291,8 @@ int ghcli_engine_report_trailers(
     GHCLI_EngineStream * stream, const GHTTP_Headers * trailers);
 /** Does nothing for a stream that was not refused any octet since the last. */
 int ghcli_engine_report_room(GHCLI_EngineStream * stream);
+/** The server wants no more of the request's content. Makes no report. */
+void ghcli_engine_stop_sending(GHCLI_EngineStream * stream);
 /** The protocol has let go of the stream already. */
 void ghcli_engine_report_end(
     GHCLI_EngineStream * stream, const GHCLI_EngineEnd * end);
@@ -325,7 +330,8 @@ void ghcli_engine_destroy(GHCLI_Engine * engine);
  */
 GHCLI_Result ghcli_engine_feed(GHCLI_Engine * engine, uint64_t now_ms,
     const uint8_t * data, size_t len, size_t * out_taken);
-/** @brief Tell an engine that nothing more arrives. */
+/** @brief Tell an engine that nothing more arrives. Only after it has taken all that
+ *         did. */
 GHCLI_Result ghcli_engine_eof(GHCLI_Engine * engine, uint64_t now_ms, int clean);
 /** @brief Whether to read from the connection now. */
 int ghcli_engine_wants_read(const GHCLI_Engine * engine);
@@ -347,7 +353,8 @@ size_t ghcli_engine_room(const GHCLI_Engine * engine);
  *
  * Refused as ::GHCLI_ERR_INVALID: a method that is no token; a scheme other than
  * the two; an empty authority or target, or one with an octet that is not visible
- * ASCII; `Expect` without content (RFC 9110 section 10.1.1); a field that could
+ * ASCII; `Expect` without content (RFC 9110 section 10.1.1); a TRACE with content or
+ * with a field that holds a secret (section 9.3.8); a field that could
  * split the head; and a field that the library writes, which are `Host`,
  * `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`,
  * `Proxy-Connection`, `TE`, `Upgrade` and `Expect`.
@@ -362,12 +369,13 @@ GHCLI_Result ghcli_engine_begin(GHCLI_Engine * engine, uint64_t now_ms,
 /**
  * @brief Send content of a request.
  *
- * @param end This is the last of it.
+ * @param end This is the last of it. Content of a declared length needs it too: the
+ *        request is not complete without.
  * @param[out] out_taken How many octets were taken. When it is fewer than @p len,
  *        the content has not ended, and on_room says when to go on.
  * @return ::GHCLI_OK; ::GHCLI_ERR_INVALID, with nothing taken, for a stream that is
  *         not sending, or content that does not add up to the declared length; or the
- *         protocol's.
+ *         protocol's, after which the request has ended.
  */
 GHCLI_Result ghcli_engine_send(GHCLI_EngineStream * stream, uint64_t now_ms,
     const uint8_t * data, size_t len, int end, size_t * out_taken);

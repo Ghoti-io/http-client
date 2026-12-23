@@ -1,6 +1,7 @@
 # HTTP Client: design
 
-**Status:** design. *What exists*, *Settings*, *URLs* and *Engines* describe the code. The rest
+**Status:** design. *What exists*, *Settings*, *URLs*, *Engines* and
+*HTTP/1.1* describe the code. The rest
 describes what is planned, and none of it is implemented yet.
 
 ## Purpose
@@ -106,9 +107,10 @@ build.
 - `GHCLI_Allocator`, cutil's `GCU_Allocator` under this library's name, and
   `ghcli_allocator_default`.
 - URLs, `GHCLI_Url` (*URLs*, below).
-- The interface of the protocol engines, internal (*Engines*, below).
-- Unit tests of all of the above; a fuzz harness for the URL reader,
-  `tests/fuzz/fuzz_url.cpp`; and the gates `make test` runs.
+- The interface of the protocol engines, internal (*Engines*, below), and the HTTP/1.1
+  engine (*HTTP/1.1*). Nothing connects them to a socket yet.
+- Unit tests of all of the above; fuzz harnesses for the URL reader,
+  `tests/fuzz/fuzz_url.cpp`, and the HTTP/1.1 engine, `tests/fuzz/fuzz_h1_client.cpp`; and the gates `make test` runs.
 - The library is compiled and linked with the hardening flags the compiler has,
   and `make check-harden` reads them back from what was built.
 - `tools/check-defects.sh` plants one defect at a time and requires the test
@@ -199,8 +201,8 @@ refused for a label that is not good Punycode.
 `src/engine/engine.h`, internal, is the interface of one connection's half of a
 protocol: octets in, octets out, the time, one next deadline, and the requests. An
 engine opens no socket and reads no clock, so all of it can be tested from memory.
-Neither HTTP/1.1 nor HTTP/2 is written yet; the tests use a protocol that follows a
-script.
+HTTP/1.1 is written (*HTTP/1.1*, below) and HTTP/2 is not. The tests of the common half
+use a protocol that follows a script.
 
 What both versions need is once, in `engine.c`:
 
@@ -218,8 +220,59 @@ What both versions need is once, in `engine.c`:
 - **Content is counted before it is sent** against the declared length. Too much, or
   an end too early, is refused with nothing sent, so a mistake of the caller does not
   break the connection.
+- **A TRACE carries no content and no secret**: its response is the request (RFC 9110
+  section 9.3.8). `Authorization`, `Proxy-Authorization`, `Cookie` and any field marked
+  sensitive are refused in one.
 - **Trailers only after content of no declared length**, in both versions, because
   HTTP/1.1 has a place for them only after chunks.
+
+## HTTP/1.1
+
+`src/engine/h1.c`: one request at a time over one connection, with the codec of
+`ghoti.io-http`. The two halves of an exchange go on at once, and the exchange ends
+with the response.
+
+**A connection is used again only if everything about the exchange was complete**: the
+response was read to its end by its own framing and lets the connection live (RFC 9112
+section 9.3), the whole request was written, and nothing followed the response. Octets
+that answer no request end the connection. They would be read as the answer to the
+next one. The same holds for octets that arrive after a request has begun and before any
+of it was written; that request ends as not processed, so any request can be repeated.
+
+**What was cut short is never whole** (section 8). A response that ends with the
+connection is whole only if the end was a proper one, which over TLS means a
+`close_notify` (section 9.8).
+
+**A transfer coding other than `chunked` is an error.** None is offered in a `TE` field, so
+a server may not use one (section 7). The codec would accept it and hand over the coded
+octets.
+
+**`Expect: 100-continue`** (RFC 9110 section 10.1.1): content waits for the 100, for a final
+response, or for `expect_ms`. Another interim response is no permission. After a final
+response no content is sent and the connection is closed, because the server may still
+wait for what was announced. A 417 is reported as the response it is.
+
+**An answer before the content is sent** stops the content if its status is 300 or more, or
+if the connection will close (RFC 9112 section 9.5), and the head's report says so. Any
+other answer does not: a server may answer while it reads, and stopping would cut the
+content short. If the response is over before the content is, the request ends with it.
+
+**To a server that last answered with HTTP/1.0** no chunks and no `Expect` are sent. Content of
+unknown length is refused there.
+
+**Content that is not read** stops the reading, at `max_stream_buffered_bytes`. At most
+64 KiB of a request's content waits to be written; the rest waits with the caller.
+
+**One wait is timed at a time**: writing (`write_stall_ms`), the 100 (`expect_ms`), the
+response's head from the end of the request (`response_head_ms`; interim responses do not
+make it later), and content (`read_stall_ms`). While the application is the one that has
+not read or not sent, nothing is timed here.
+
+**Canceling** drops a request that was not written at all. Otherwise the rest of the
+response is read and dropped if its length is known, at most 64 KiB of it is left and it
+comes within a second; if not, the connection is closed.
+
+`CONNECT` is refused here: a tunnel is not an exchange.
 
 ## Conventions the code will follow
 

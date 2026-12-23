@@ -777,6 +777,56 @@ plant url-refused-leaks src/url/url.c testUrl \
   ghcli_url_free(u);' \
     'invalid:'
 
+# ---- What the fuzz harness of the HTTP/1.1 engine checks ----------------------
+
+plant fuzz-h1-window src/engine/h1.c fuzz-replay \
+  'unread content is bounded' \
+    '    if (h->head_done && allowance(e, h) < most) {' \
+    '    if (h->interim && allowance(e, h) < most) {'
+
+plant fuzz-h1-no-deadline src/engine/h1.c fuzz-replay \
+  'a wait has a deadline' \
+    '  if (!h->head_done) {
+    *out_setting = "response_head_ms";
+    return later(h->sent_ms, e->timeouts.response_head_ms);' \
+    '  if (!h->head_done) {
+    return GHCLI_NO_DEADLINE;'
+
+plant fuzz-h1-end-lost src/engine/h1.c fuzz-replay \
+  'one end for each request' \
+    '  shut(h, GHCLI_ENGINE_ABORT);
+  if (s != NULL) {' \
+    '  shut(h, GHCLI_ENGINE_ABORT);
+  if (s != NULL && cause != GHCLI_ENGINE_CAUSE_CUT) {'
+
+plant fuzz-h1-cut-is-whole src/engine/h1.c fuzz-replay \
+  'a whole response is whole' \
+    '  if (r == GHTTP_ERR_OOM) {
+    fail_http(h, r);
+  } else if (' \
+    '  if (r == GHTTP_ERR_OOM) {
+    fail_http(h, r);
+  } else if (h->head_done) {
+    complete(e, h, 0);
+  } else if ('
+
+plant fuzz-h1-head-content src/engine/h1.c fuzz-replay \
+  'HEAD has no content' \
+    '    r = ghttp_parser_expect_response_to(h->parser, ghttp_request_method(out));' \
+    '    r = ghttp_parser_expect_response_to(h->parser, "GET");'
+
+plant fuzz-h1-dead-has-room src/engine/h1.c fuzz-replay \
+  'a connection that ended carries no more' \
+    '  return h->dead == GHCLI_ENGINE_OPEN && is_idle(h) ? 1 : 0;' \
+    '  return is_idle(h) ? 1 : 0;'
+
+plant fuzz-h1-twice src/engine/h1.c fuzz-replay \
+  'no octet is given twice' \
+    '    (void)ghcli_engine_report_content(h->stream, data, len);' \
+    '    if (ghcli_engine_report_content(h->stream, data, len) && len > 40) {
+      (void)ghcli_engine_report_content(h->stream, data, 1);
+    }'
+
 # ---- What the engines share ------------------------------------------------------
 
 plant engine-target-unchecked src/engine/engine.c testEngine \
@@ -788,8 +838,8 @@ plant engine-target-unchecked src/engine/engine.c testEngine \
 plant engine-field-split src/engine/engine.c testEngine \
   'EngineTest.AFieldThatSplitsTheHeadOrIsTheLibrarysIsRefused @ engine-field-split' \
     '    if (!ghttp_field_is_sendable(f->name, f->name_len, f->value, f->value_len) ||
-        is_owned(f)) {' \
-    '    if (f->name_len == 0 || is_owned(f)) {'
+        is_owned(f) || (trace && is_secret(f))) {' \
+    '    if (f->name_len == 0 || is_owned(f) || (trace && is_secret(f))) {'
 
 # A Content-Length of the caller sent beside the one of the library.
 plant engine-field-owned src/engine/engine.c testEngine \
@@ -924,6 +974,267 @@ plant engine-output-unbounded src/engine/engine.c testEngine \
   'EngineTest.TheRestIsPassedOn @ engine-output' \
     '  if (n > waiting || !enter(e, now_ms)) {' \
     '  if (!enter(e, now_ms)) {'
+
+# ---- The HTTP/1.1 engine ----------------------------------------------------------
+
+plant engine-trace-secret src/engine/engine.c testEngine \
+  'EngineTest.ATraceCarriesNothingThatShouldNotComeBack @ engine-trace-secret' \
+    '        is_owned(f) || (trace && is_secret(f))) {' \
+    '        is_owned(f) || (trace && f->sensitive)) {'
+
+plant engine-trace-content src/engine/engine.c testEngine \
+  'EngineTest.ATraceCarriesNothingThatShouldNotComeBack @ engine-trace-content' \
+    '  if (trace && q->content != GHCLI_ENGINE_CONTENT_NONE) {' \
+    '  if (trace && q->content == GHCLI_ENGINE_CONTENT_LENGTH) {'
+
+plant h1-host-last src/engine/h1.c testH1 \
+  'H1Request.HostIsFirstAndTheCallersFieldsAreKept @ h1-host-first' \
+    '  if (r == GHTTP_OK) {
+    r = add_field(a, fields, "Host", 4, q->authority, q->authority_len);
+  }
+  for (size_t i = 0; r == GHTTP_OK && i < q->field_count; i++) {
+    const GHCLI_EngineField * f = &q->fields[i];
+    r = add_field(a, fields, f->name, f->name_len, f->value, f->value_len);
+  }' \
+    '  for (size_t i = 0; r == GHTTP_OK && i < q->field_count; i++) {
+    const GHCLI_EngineField * f = &q->fields[i];
+    r = add_field(a, fields, f->name, f->name_len, f->value, f->value_len);
+  }
+  if (r == GHTTP_OK) {
+    r = add_field(a, fields, "Host", 4, q->authority, q->authority_len);
+  }'
+
+plant h1-length-zero-unsaid src/engine/h1.c testH1 \
+  'H1Request.AMethodThatExpectsContentSaysThatThereIsNone @ h1-length-zero' \
+    '      method_is(q, "PUT") || method_is(q, "PATCH")) {' \
+    '      method_is(q, "PUT")) {'
+
+plant h1-trailers-lost src/engine/h1.c testH1 \
+  'H1Request.ContentOfNoKnownLengthIsWrittenInChunks @ h1-trailers-sent' \
+    'ghttp_write_chunked_end(h->back, h->trailers)' \
+    'ghttp_write_chunked_end(h->back, NULL)'
+
+plant h1-output-unbounded src/engine/h1.c testH1 \
+  'H1Request.OutputIsBoundedAndRoomIsReported @ h1-output-bound' \
+    '  const size_t n = len < room ? len : room;' \
+    '  const size_t n = room == 0 ? 0 : len;'
+
+plant h1-room-unsaid src/engine/h1.c testH1 \
+  'H1Request.OutputIsBoundedAndRoomIsReported @ h1-room' \
+    '  if (h->stream != NULL && h->send == SEND_OPEN &&
+      pending(h) <=' \
+    '  if (h->stream != NULL && h->send == SEND_HOLD &&
+      pending(h) <='
+
+plant h1-trailers-unread src/engine/h1.c testH1 \
+  'H1Response.ByItsLastChunk @ h1-trailers-read' \
+    'ghttp_headers_count(trailers) > 0 &&' \
+    'ghttp_headers_count(trailers) > 1 &&'
+
+plant h1-eof-unclean-whole src/engine/h1.c testH1 \
+  'H1Response.ByTheEndOfTheConnectionIfThatIsAProperOne @ h1-eof-unclean' \
+    'h->head_done && clean) {' \
+    'h->head_done && clean >= 0) {'
+
+plant h1-head-with-content src/engine/h1.c testH1 \
+  'H1Response.WithItsHeadWhereThereIsNoContent @ h1-head' \
+    '    r = ghttp_parser_expect_response_to(h->parser, ghttp_request_method(out));' \
+    '    r = ghttp_parser_expect_response_to(h->parser, "GET");'
+
+plant h1-cut-is-whole src/engine/h1.c testH1 \
+  'H1Response.CutShortIsAnErrorAndKeepsWhatArrived @ h1-cut' \
+    '  if (r == GHTTP_ERR_OOM) {
+    fail_http(h, r);
+  } else if (' \
+    '  if (r == GHTTP_ERR_OOM) {
+    fail_http(h, r);
+  } else if (h->head_done) {
+    complete(e, h, 0);
+  } else if ('
+
+plant h1-answered-unsaid src/engine/h1.c testH1 \
+  'H1Response.CutShortIsAnErrorAndKeepsWhatArrived @ h1-answered' \
+    '    h->answered |= used > 0;' \
+    '    h->answered |= h->head_done;'
+
+plant h1-coded-content src/engine/h1.c testH1 \
+  'H1Response.WhatIsWrongIsAnErrorAndTheConnectionIsNotUsedAgain @ h1-refused' \
+    '    if (other > 0) {' \
+    '    if (chunked == 0) {'
+
+plant h1-interims-unbounded src/engine/h1.c testH1 \
+  'H1Response.ALimitIsNamed @ h1-limit' \
+    '    if (++h->interims > e->limits.max_interim_responses) {' \
+    '    if (++h->interims > UINT64_MAX - 1) {'
+
+plant h1-limit-misnamed src/engine/h1.c testH1 \
+  'H1Response.ALimitIsNamed @ h1-limit-name' \
+    '      setting = "max_response_fields";' \
+    '      setting = "max_response_head_bytes";'
+
+plant h1-close-unread src/engine/h1.c testH1 \
+  'H1Persistence.IsWhatTheResponseSays @ h1-persist' \
+    '  return no == 0 && (minor >= 1 || yes > 0);' \
+    '  return minor >= 1 || (no == 0 && yes > 0);'
+
+plant h1-method-kept src/engine/h1.c testH1 \
+  'H1Persistence.OneRequestAfterAnother @ h1-method-told' \
+    '  if (r == GHTTP_OK) {
+    r = ghttp_parser_expect_response_to(' \
+    '  if (r == GHTTP_OK && h->peer_is_1_0) {
+    r = ghttp_parser_expect_response_to('
+
+plant h1-rest-ignored src/engine/h1.c testH1 \
+  'H1Persistence.ASecondResponseIsNotTheNextOne @ h1-rest' \
+    '      take_end(e, h, off < len);' \
+    '      take_end(e, h, 0);
+      off = len;'
+
+plant h1-unsolicited-ignored src/engine/h1.c testH1 \
+  'H1Persistence.ASecondResponseIsNotTheNextOne @ h1-unsolicited' \
+    '        shut(h, GHCLI_ENGINE_ABORT);
+      }
+      break;' \
+    '        off = len;
+      }
+      break;'
+
+plant h1-answer-before-request src/engine/h1.c testH1 \
+  'H1Persistence.ASecondResponseIsNotTheNextOne @ h1-before-request' \
+    '    if (!h->touched && !h->discarding) {' \
+    '    if (h->dead != GHCLI_ENGINE_OPEN) {'
+
+plant h1-drain-idle-open src/engine/h1.c testH1 \
+  'H1Persistence.DrainingClosesWhenTheRequestHasEnded @ h1-drain-idle' \
+    '  if (h->dead == GHCLI_ENGINE_OPEN && h->stream == NULL) {' \
+    '  if (h->dead == GHCLI_ENGINE_OPEN && h->discarding) {'
+
+plant h1-drain-kept src/engine/h1.c testH1 \
+  'H1Persistence.DrainingClosesWhenTheRequestHasEnded @ h1-drain' \
+    '!rest && !e->draining) {' \
+    '!rest && e->now_ms != UINT64_MAX) {'
+
+plant h1-chunks-to-10 src/engine/h1.c testH1 \
+  'H1Persistence.AServerOfHttp10IsSentNoChunksAndNoExpectation @ h1-chunks-to-10' \
+    '  h->peer_is_1_0 = head.minor == 0;' \
+    '  h->peer_is_1_0 = 0;'
+
+plant h1-expect-not-held src/engine/h1.c testH1 \
+  'H1Expect.ContentWaitsForTheHundred @ h1-expect-held' \
+    'SEND_DONE : expect ? SEND_HOLD : SEND_OPEN;' \
+    'SEND_DONE : SEND_OPEN;'
+
+plant h1-expect-any-interim src/engine/h1.c testH1 \
+  'H1Expect.ContentWaitsForTheHundred @ h1-expect-103' \
+    '        head.status == 100) {' \
+    '        head.status >= 100) {'
+
+plant h1-expect-for-ever src/engine/h1.c testH1 \
+  'H1Expect.TheWaitEnds @ h1-expect-time' \
+    '    // RFC 9110 section 10.1.1: a client does not wait for ever for a 100.
+    (void)release(e, h);' \
+    '    h->held_ms = e->now_ms;'
+
+plant h1-expect-end-lost src/engine/h1.c testH1 \
+  'H1Expect.AnEndThatWasHeldIsWrittenAfterTheHundred @ h1-expect-end' \
+    '  if (h->end_wanted) {' \
+    '  if (h->end_wanted && !h->chunked) {'
+
+plant h1-expect-final-ignored src/engine/h1.c testH1 \
+  'H1Expect.AFinalAnswerMeansNoContent @ h1-expect-final' \
+    '      (h->send == SEND_HOLD || head.status >= 300 || !h->keep)) {' \
+    '      (head.status >= 400 || !h->keep)) {'
+
+plant h1-stopped-kept src/engine/h1.c testH1 \
+  'H1Expect.AFinalAnswerMeansNoContent @ h1-stopped-close' \
+    '    h->stopped = 1;
+    h->send = SEND_DONE;' \
+    '    h->sent = 1;
+    h->send = SEND_DONE;'
+
+plant h1-early-refusal-ignored src/engine/h1.c testH1 \
+  'H1Early.ARefusalStopsTheContentAndIsReadWhole @ h1-early-refusal' \
+    'head.status >= 300 || !h->keep)) {' \
+    '!h->keep)) {'
+
+plant h1-early-accept-stops src/engine/h1.c testH1 \
+  'H1Early.AnAcceptanceDoesNot @ h1-early-accept' \
+    'head.status >= 300 || !h->keep)) {' \
+    'head.status >= 200 || !h->keep)) {'
+
+plant h1-unsent-kept src/engine/h1.c testH1 \
+  'H1Early.AnAnswerThatIsOverFirstEndsTheRequest @ h1-unsent' \
+    '  if (h->keep && h->sent && !h->stopped && !rest' \
+    '  if (h->keep && !h->stopped && !rest'
+
+plant h1-window-ignored src/engine/h1.c testH1 \
+  'H1Window.NoMoreIsTakenThanMayBeUnread @ h1-window' \
+    '    if (h->head_done && allowance(e, h) < most) {' \
+    '    if (h->interim && allowance(e, h) < most) {'
+
+plant h1-reads-when-full src/engine/h1.c testH1 \
+  'H1Window.NoMoreIsTakenThanMayBeUnread @ h1-wants-read' \
+    '(!h->head_done || allowance(e, h) > 0);' \
+    '(!h->head_done || h->stream != NULL);'
+
+plant h1-window-timed src/engine/h1.c testH1 \
+  'H1Window.NoMoreIsTakenThanMayBeUnread @ h1-window-clock' \
+    '  if (allowance(e, h) == 0) {
+    return GHCLI_NO_DEADLINE;
+  }
+' \
+    ''
+
+plant h1-window-old-clock src/engine/h1.c testH1 \
+  'H1Window.NoMoreIsTakenThanMayBeUnread @ h1-window-restart' \
+    '    of(e)->read_ms = e->now_ms;' \
+    '    of(e)->cancel_ms = e->now_ms;'
+
+plant h1-write-untimed src/engine/h1.c testH1 \
+  'H1Time.EachWaitHasALimitOfItsOwn @ h1-clock' \
+    '    fail(h, GHCLI_ERR_IO, GHCLI_ENGINE_CAUSE_TIMEOUT, setting);' \
+    '    h->wrote_ms = h->sent_ms = h->read_ms = e->now_ms;'
+
+plant h1-clock-misnamed src/engine/h1.c testH1 \
+  'H1Time.EachWaitHasALimitOfItsOwn @ h1-clock-name' \
+    '    *out_setting = "response_head_ms";' \
+    '    *out_setting = "read_stall_ms";'
+
+plant h1-cancel-unsent-sent src/engine/h1.c testH1 \
+  'H1Cancel.BeforeAnythingWasSentNothingIs @ h1-cancel-unsent' \
+    '  if (!h->touched) {
+    drop_output(h);' \
+    '  if (!h->touched) {'
+
+plant h1-discard-never src/engine/h1.c testH1 \
+  'H1Cancel.AShortRestIsReadAndTheConnectionKept @ h1-discard' \
+    '      h->left <= GHCLI_H1_DISCARD_MAX) {' \
+    '      h->left == 0) {'
+
+plant h1-discard-any src/engine/h1.c testH1 \
+  'H1Cancel.AShortRestIsReadAndTheConnectionKept @ h1-discard-most' \
+    '      h->left <= GHCLI_H1_DISCARD_MAX) {' \
+    '      h->left <= UINT64_MAX - 1) {'
+
+plant h1-discard-untimed src/engine/h1.c testH1 \
+  'H1Cancel.AShortRestIsReadAndTheConnectionKept @ h1-discard-time' \
+    '  if (h->discarding) {
+    shut(h, GHCLI_ENGINE_ABORT);' \
+    '  if (h->discarding) {
+    h->cancel_ms = e->now_ms;'
+
+plant h1-memory-no-end src/engine/h1.c testH1 \
+  'H1Memory.EveryAllocationMayFail @ h1-memory-end' \
+    '      h->answered |= most > 0;
+      fail_http(h, r);' \
+    '      h->answered |= most > 0;
+      shut(h, GHCLI_ENGINE_ABORT);'
+
+plant h1-method-leaks src/engine/h1.c testH1 \
+  'H1Memory.EveryAllocationMayFail @ h1-memory-leak' \
+    '  const GHTTP_Result r = set(q, copy);
+  gcu_allocator_free(a, copy);' \
+    '  const GHTTP_Result r = set(q, copy);'
 
 # ---- Run what was queued above ---------------------------------------------------
 

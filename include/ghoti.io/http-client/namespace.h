@@ -75,6 +75,7 @@
 #define ghcli_engine_drain GHOTIIO_HTTP_CLIENT(ghcli_engine_drain)
 #define ghcli_engine_eof GHOTIIO_HTTP_CLIENT(ghcli_engine_eof)
 #define ghcli_engine_feed GHOTIIO_HTTP_CLIENT(ghcli_engine_feed)
+#define ghcli_engine_h1_ops GHOTIIO_HTTP_CLIENT(ghcli_engine_h1_ops)
 #define ghcli_engine_next_deadline GHOTIIO_HTTP_CLIENT(ghcli_engine_next_deadline)
 #define ghcli_engine_output GHOTIIO_HTTP_CLIENT(ghcli_engine_output)
 #define ghcli_engine_output_consume GHOTIIO_HTTP_CLIENT(ghcli_engine_output_consume)
@@ -88,6 +89,7 @@
 #define ghcli_engine_room GHOTIIO_HTTP_CLIENT(ghcli_engine_room)
 #define ghcli_engine_send GHOTIIO_HTTP_CLIENT(ghcli_engine_send)
 #define ghcli_engine_send_trailers GHOTIIO_HTTP_CLIENT(ghcli_engine_send_trailers)
+#define ghcli_engine_stop_sending GHOTIIO_HTTP_CLIENT(ghcli_engine_stop_sending)
 #define ghcli_engine_tick GHOTIIO_HTTP_CLIENT(ghcli_engine_tick)
 #define ghcli_engine_wants_read GHOTIIO_HTTP_CLIENT(ghcli_engine_wants_read)
 

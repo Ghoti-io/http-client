@@ -150,6 +150,7 @@ inline const GHCLI_EngineOps * Ops() {
       [](GHCLI_Engine * e, GHCLI_EngineStream * stream) {
         Of(e).log += "cancel ";
         Forget(Of(e), stream);
+        return GHCLI_PROCESSED_MAYBE;
       },
       /* reusable */ [](const GHCLI_Engine * e) { return Of(e).reusable; },
       /* drain */ [](GHCLI_Engine * e) { Of(e).log += "drain "; },

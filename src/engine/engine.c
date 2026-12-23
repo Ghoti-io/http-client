@@ -107,7 +107,7 @@ static int out_of_order(GHCLI_EngineStream * s) {
     return 0;
   }
   e->internal_errors++;
-  e->ops->cancel(e, s);
+  (void)e->ops->cancel(e, s);
   const GHCLI_EngineEnd end = {.result = GHCLI_ERR_INTERNAL,
       .cause = GHCLI_ENGINE_CAUSE_INTERNAL,
       .processed = GHCLI_PROCESSED_MAYBE};
@@ -179,6 +179,11 @@ int ghcli_engine_report_room(GHCLI_EngineStream * s) {
   return unwatch(s, &w);
 }
 
+void ghcli_engine_stop_sending(GHCLI_EngineStream * s) {
+  s->sending = 0;
+  s->short_taken = 0;
+}
+
 // ---- The connection's side -----------------------------------------------------
 
 static int ops_are_whole(const GHCLI_EngineOps * o) {
@@ -221,10 +226,10 @@ GHCLI_Result ghcli_engine_create(const GHCLI_EngineOps * ops, void * config,
 
 static void cancel_stream(GHCLI_EngineStream * s) {
   GHCLI_Engine * e = s->engine;
-  e->ops->cancel(e, s);
+  const GHCLI_Processed processed = e->ops->cancel(e, s);
   const GHCLI_EngineEnd end = {.result = GHCLI_ERR_IO,
       .cause = GHCLI_ENGINE_CAUSE_CANCELED,
-      .processed = GHCLI_PROCESSED_MAYBE};
+      .processed = processed};
   ghcli_engine_report_end(s, &end);
 }
 
@@ -368,6 +373,12 @@ static int is_owned(const GHCLI_EngineField * f) {
   return 0;
 }
 
+// RFC 9110 section 9.3.8: what a TRACE carries comes back in its response.
+static int is_secret(const GHCLI_EngineField * f) {
+  return f->sensitive || name_is(f, "authorization") ||
+      name_is(f, "proxy-authorization") || name_is(f, "cookie");
+}
+
 static int is_visible(const char * s, size_t n) {
   if (s == NULL || n == 0) {
     return 0;
@@ -406,10 +417,14 @@ static int is_good(const GHCLI_EngineRequest * q) {
   default:
     return 0;
   }
+  const int trace = q->method_len == 5 && memcmp(q->method, "TRACE", 5) == 0;
+  if (trace && q->content != GHCLI_ENGINE_CONTENT_NONE) {
+    return 0;
+  }
   for (size_t i = 0; i < q->field_count; i++) {
     const GHCLI_EngineField * f = &q->fields[i];
     if (!ghttp_field_is_sendable(f->name, f->name_len, f->value, f->value_len) ||
-        is_owned(f)) {
+        is_owned(f) || (trace && is_secret(f))) {
       return 0;
     }
   }
