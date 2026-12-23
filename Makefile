@@ -13,13 +13,12 @@ PROJECT := http-client
 # library adds it here, to EDGES_ALLOWED and to the suite manifest together.
 # Planned:
 #   tls - TLS on the connections it opens.
-#   net - dialing, connections and deadlines.
 #   certificate-fetch - the evidence that a server's certificate is revoked.
-DEPS := cutil unicode http
+DEPS := cutil unicode http net
 
 # The Ghoti libraries this one may include or link (check-edges): exactly DEPS,
 # so an edge is allowed only once the suite manifest declares it.
-EDGES_ALLOWED := cutil|unicode|http
+EDGES_ALLOWED := cutil|unicode|http|net
 
 BUILD ?= release
 # The build as given (release or debug), before the platform is prefixed to it
@@ -398,7 +397,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-harden check-specs
-.PHONY: libver-gen
+.PHONY: libver-gen interop-ask interop-build check-interop
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
 .PHONY: fuzz fuzz-clean fuzz-url fuzz-run-url
@@ -490,6 +489,29 @@ SPECS_CHECK_DIR := $(BUILD_DIR)/specs-check
 # nothing reads as one that passed. GHCLI_SPECS_SKIP=1 leaves it out on purpose,
 # and it says so. tools/specs/SOURCES has the publishers' own URLs; the hash is
 # what is trusted, so any copy will do.
+# Interoperability (tools/oracle/interop.py): the client against nginx, Apache httpd and Go's
+# net/http, from the image tools/oracle/containers/IMAGES names, and against http-server's
+# echo_server example, which INTEROP_ECHO names. Not part of `make test`: it needs podman or
+# docker ($GHCLI_CONTAINER) and the image, and fails, never skips, without them.
+INTEROP_IMAGE := $(shell awk -F'\t' '!/^\#/ && NF >= 2 {print $$2; exit}' tools/oracle/containers/IMAGES)
+INTEROP_ENGINE := $(or $(GHCLI_CONTAINER),$(shell command -v podman >/dev/null 2>&1 && echo podman || echo docker))
+INTEROP_ASK := $(APP_DIR)/oracle/ask$(EXE_EXTENSION)
+
+$(INTEROP_ASK): tools/oracle/ask.c $(APP_DIR)/$(STATIC_TARGET) $(FLAGS_STAMP) | $(APP_DIR)/$(TARGET) $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
+
+interop-ask: $(INTEROP_ASK) ## Build the program the interoperability cases run
+
+interop-build: ## Build the pinned image of the servers the client is run against
+	$(INTEROP_ENGINE) build -t $(INTEROP_IMAGE) \
+		-f tools/oracle/containers/peers/Containerfile tools/oracle/containers/peers
+
+check-interop: $(INTEROP_ASK) ## Run the client against real servers (INTEROP_ECHO=, http-server's echo_server)
+	python3 -B tools/oracle/interop.py --ask $(abspath $(INTEROP_ASK)) \
+		--echo $(abspath $(INTEROP_ECHO)) \
+		$(foreach d,$(abspath $(CURDIR) $(PREFIX) $(dir $(INTEROP_ECHO))),--mount $(d))
+
 check-specs: ## Check the cited texts (.specs, or a copy) against tools/specs/SHA256SUMS
 	@from="$${GHCLI_SPECS_FROM:-.specs}"; \
 	if [ ! -d "$$from" ] && [ "$${GHCLI_SPECS_SKIP:-}" = 1 ]; then \

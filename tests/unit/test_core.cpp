@@ -48,7 +48,7 @@ TEST(Result, VocabularyIsTheSuitesInItsOrder) {
   EXPECT_EQ(GHCLI_ERR_OOM, 6);
   EXPECT_EQ(GHCLI_ERR_INVALID, 7);
   EXPECT_EQ(GHCLI_ERR_INTERNAL, 8);
-  EXPECT_EQ(GHCLI_RESULT_COUNT, 9);
+  EXPECT_EQ(GHCLI_RESULT_COUNT, 10);
 }
 
 int main(int argc, char ** argv) {

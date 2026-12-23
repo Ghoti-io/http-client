@@ -138,7 +138,7 @@ const GHCLI_EngineHandler kHandler = {
     [](void * user, const GHCLI_EngineEnd * end) {
       Request * r = Of(user);
       r->ends++;
-      Require((end->result == GHCLI_OK) == (end->cause == GHCLI_ENGINE_CAUSE_NONE),
+      Require((end->result == GHCLI_OK) == (end->cause == GHCLI_CAUSE_NONE),
           "an error has a cause");
       Require(end->result != GHCLI_OK ||
               (r->heads == 1 && (!r->counted || r->content == r->declared)),

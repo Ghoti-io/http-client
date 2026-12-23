@@ -1,7 +1,7 @@
 # HTTP Client: design
 
-**Status:** design. *What exists*, *Settings*, *URLs*, *Engines* and
-*HTTP/1.1* describe the code. The rest
+**Status:** design. *What exists*, *Settings*, *URLs*, *Engines*,
+*HTTP/1.1*, *Requests* and *Where a request may go* describe the code. The rest
 describes what is planned, and none of it is implemented yet.
 
 ## Purpose
@@ -54,6 +54,7 @@ that first follows it.
 | --- | --- |
 | RFC 1035 | how long a host name and its labels can be |
 | RFC 3986 | how a URL is read, resolved and written |
+| RFC 6761 | what `localhost` means |
 | RFC 9110, 9112, 9113 | HTTP, HTTP/1.1 and HTTP/2 |
 | UTS #46, revision 35 | the ASCII form of a host in Unicode |
 
@@ -79,13 +80,16 @@ several clients exist.
 
 ## Dependencies
 
-It depends on `cutil` today, for the allocator. A library is declared as a
-dependency only once code here calls into it, so each of these is added by the
-commit that first does:
+- `cutil`, for the allocator, the event loop, sockets and locks.
+- `unicode`, for the ASCII form of a host.
+- `http`, for the HTTP codecs.
+- `net`, for dialing, connections, the memory budget and fibers. It brings `tls`,
+  `certificate` and `security` with it.
+
+A library is declared as a dependency only once code here calls into it, so each of
+these is added by the commit that first does:
 
 - `tls`, for TLS on the connections it opens.
-- `net`, for dialing, connections and deadlines.
-- `http`, for the HTTP codecs.
 - `certificate-fetch`, for the evidence that a server's certificate is revoked.
 
 `make check-edges` enforces the declared list: an `#include` of another
@@ -108,9 +112,18 @@ build.
   `ghcli_allocator_default`.
 - URLs, `GHCLI_Url` (*URLs*, below).
 - The interface of the protocol engines, internal (*Engines*, below), and the HTTP/1.1
-  engine (*HTTP/1.1*). Nothing connects them to a socket yet.
+  engine (*HTTP/1.1*).
+- The client, `GHCLI_Client`, and requests over HTTP/1.1 without TLS (*Requests*,
+  below), one connection for each. `ghcli_fetch()` collects a small response, and
+  `fiber.h` has calls that wait. `examples/get.c` uses it.
 - Unit tests of all of the above; fuzz harnesses for the URL reader,
   `tests/fuzz/fuzz_url.cpp`, and the HTTP/1.1 engine, `tests/fuzz/fuzz_h1_client.cpp`; and the gates `make test` runs.
+- `make check-interop` runs the client against nginx, Apache httpd, Go's `net/http` and
+  `http-server`'s echo example. The first three are in one image, built by
+  `make interop-build` from pins in `tools/oracle/containers`. It is not part of
+  `make test`, because it needs a container engine. It fails when the image is missing or
+  is not as pinned, and after the servers are stopped it requires that a case of each
+  fails.
 - The library is compiled and linked with the hardening flags the compiler has,
   and `make check-harden` reads them back from what was built.
 - `tools/check-defects.sh` plants one defect at a time and requires the test
@@ -252,8 +265,9 @@ response, or for `expect_ms`. Another interim response is no permission. After a
 response no content is sent and the connection is closed, because the server may still
 wait for what was announced. A 417 is reported as the response it is.
 
-**An answer before the content is sent** stops the content if its status is 300 or more, or
-if the connection will close (RFC 9112 section 9.5), and the head's report says so. Any
+**An answer before the content is sent** stops the content if its status is 300 or more
+(RFC 9112 section 9.5), and the head's report says so. That the connection will close
+afterwards does not: it closes after both. Any
 other answer does not: a server may answer while it reads, and stopping would cut the
 content short. If the response is over before the content is, the request ends with it.
 
@@ -273,6 +287,66 @@ response is read and dropped if its length is known, at most 64 KiB of it is lef
 comes within a second; if not, the connection is closed.
 
 `CONNECT` is refused here: a tunnel is not an exchange.
+
+## Requests
+
+`src/client/request.c` joins an engine to a connection of `net`. The engine knows the
+protocol and has no socket, and the connection has the socket and knows no protocol.
+
+**A request is told exactly one end**, from its loop, and nothing is told from inside
+the start, the cancel or the release. A failure found at once is told on the loop's next
+turn. The end says what went wrong (`GHCLI_Cause`), how far the request had come
+(`GHCLI_Phase`), whether the server may have acted on it (`GHCLI_Processed`), which
+limit or time limit it was, and what `net` said of connecting.
+
+**Threads.** A client can be used from any thread, and its requests can be on any number of
+loops. A request belongs to the loop it was started on; its cancel and its release can
+come from any thread. They set a flag under the request's lock and post one record to the
+loop, which allocates nothing and so cannot fail for want of memory. Nothing begins
+after a release: the callbacks look at it first.
+
+**Counts.** The application's handle, the run from start to end, a dial, a connection, a
+posted record and a timer hold one count each, and the last frees the request. A client
+refuses to be destroyed while a request, a dial or a connection is left.
+
+**Calls inside calls.** The application may consume, send, cancel, release and start other
+requests from a callback. Each way into a request is counted, and only the outermost one
+moves octets, sets the timer and takes the request apart, so nothing is freed under a call
+that is using it.
+
+**Memory** is taken from one budget for each client, `max_memory_bytes`, and what a server can
+make a request hold is bounded: the engine's `max_stream_buffered_bytes`, what `net` hands over
+in one read, and what `net` holds while reading is paused. Reading stops there, and the
+server waits.
+
+**`ghcli_fetch()` has no default for how much it holds**, and refuses 0. A default that is right
+for one program is a hole in another.
+
+**`User-Agent`** is this library's name without a version, which would tell a server which
+defects a program has. A request's own replaces it, and an empty one leaves it out.
+
+## Where a request may go
+
+A client has an address rule, `net`'s `GNIO_AddressRule`, and a request can have one too. **A
+request's can only be stricter**: what applies is what both allow. It is judged for each
+address before any is connected to, whether the host was a name, an address or `localhost`,
+and one refused address refuses the name in both families. The connection is made to an
+address that was judged, so a name that answers differently the next time gains nothing. The
+cause is `policy`, apart from a lookup that failed.
+
+**The default allows every address.** Most clients are made to talk to servers their own
+configuration names, and those are often private. A program that fetches URLs others chose
+sets a rule of zero, which allows public addresses only; the header says so where the
+setting is, and `examples/get.c` does it.
+
+`GHCLI_ClientConfig.allow` judges the URL before that, for a rule by host or port. It cannot
+say where a name leads.
+
+**`localhost`, and every name under it, is this machine** (RFC 6761 section 6.3): `::1` and
+`127.0.0.1`, without a lookup, and then judged like any address.
+
+What this does not see: an address behind a NAT64 prefix of the network's own, which nothing
+in the address tells apart from any other.
 
 ## Conventions the code will follow
 

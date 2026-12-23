@@ -1,0 +1,152 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Client.
+ *
+ * Ghoti.io HTTP Client is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Client is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file
+ *
+ * The client: its settings, its budget and its dialer (client.h).
+ */
+
+#include <ghoti.io/http-client/macros.h>
+
+#include <ghoti.io/http-client/client.h>
+
+#include <ghoti.io/cutil/allocator.h>
+#include <ghoti.io/cutil/atomic.h>
+#include <ghoti.io/http/rules.h>
+
+#include <string.h>
+
+#include "internal.h"
+
+// A product name is a token (RFC 9110 section 10.1.5). No version: it would tell a
+// server which defects this program has.
+#define DEFAULT_USER_AGENT "ghoti.io-http-client"
+
+uint64_t ghcli_now_ms(void) {
+  const GNIO_Clock * c = gnio_clock_system();
+  return c->monotonic_ms(c->ctx);
+}
+
+void ghcli_client_config_default(GHCLI_ClientConfig * config) {
+  if (config != NULL) {
+    memset(config, 0, sizeof *config);
+    ghcli_limits_default(&config->limits);
+    ghcli_timeouts_default(&config->timeouts);
+  }
+}
+
+// What is not NULL is released; the client itself is last. Says whether all of it was.
+static int take_apart(GHCLI_Client * c) {
+  if (c->dialer != NULL) {
+    if (gnio_dialer_destroy(c->dialer, NULL) != GNIO_OK) {
+      return 0;
+    }
+    c->dialer = NULL;
+  }
+  if (c->user_agent != NULL) {
+    gcu_allocator_free(c->alloc, c->user_agent);
+    c->user_agent = NULL;
+  }
+  // Refused while a socket that is still closing has memory of it.
+  if (c->budget != NULL && gnio_budget_destroy(c->budget) != GNIO_OK) {
+    return 0;
+  }
+  gcu_allocator_free(c->base, c);
+  return 1;
+}
+
+static GHCLI_Result make_dialer(GHCLI_Client * c, const GHCLI_ClientConfig * config) {
+  GNIO_DialerConfig d;
+  gnio_dialer_config_default(&d);
+  d.resolver = config->resolver;
+  d.budget = c->budget;
+  d.clock = gnio_clock_system();
+  d.timeouts.dial_ms = c->timeouts.connect_ms;
+  d.timeouts.handshake_ms = c->timeouts.handshake_ms;
+  if (d.timeouts.resolution_delay_ms > d.timeouts.dial_ms) {
+    d.timeouts.resolution_delay_ms = d.timeouts.dial_ms;
+  }
+  const GNIO_Result r = gnio_dialer_create(&d, &c->dialer);
+  return r == GNIO_OK ? GHCLI_OK
+      : r == GNIO_ERR_OOM ? GHCLI_ERR_OOM
+      : r == GNIO_ERR_UNSUPPORTED ? GHCLI_ERR_UNSUPPORTED
+                                  : GHCLI_ERR_INTERNAL;
+}
+
+GHCLI_Result ghcli_client_create(
+    const GHCLI_ClientConfig * config, GHCLI_Client ** out_client) {
+  GHCLI_ClientConfig defaults;
+  if (config == NULL) {
+    ghcli_client_config_default(&defaults);
+    config = &defaults;
+  }
+  const char * agent = config->user_agent ? config->user_agent : DEFAULT_USER_AGENT;
+  const size_t agent_len = strlen(agent);
+  if (out_client == NULL ||
+      ghcli_limits_validate(&config->limits, NULL) != GHCLI_OK ||
+      ghcli_timeouts_validate(&config->timeouts, NULL) != GHCLI_OK ||
+      !ghttp_field_is_sendable("User-Agent", 10, agent, agent_len)) {
+    return GHCLI_ERR_INVALID;
+  }
+  const GHCLI_Allocator * base =
+      config->allocator ? config->allocator : ghcli_allocator_default();
+  GHCLI_Client * c = gcu_allocator_calloc(base, 1, sizeof *c);
+  if (c == NULL) {
+    return GHCLI_ERR_OOM;
+  }
+  c->base = base;
+  gcu_atomic_size_init(&c->request_count, 0);
+  gcu_atomic_size_init(&c->connections, 0);
+  c->limits = config->limits;
+  c->timeouts = config->timeouts;
+  if (config->address_rule != NULL) {
+    c->ruled = 1;
+    c->rule = *config->address_rule;
+  }
+  c->allow = config->allow;
+  c->allow_user = config->allow_user;
+  GHCLI_Result result = GHCLI_ERR_OOM;
+  if (gnio_budget_create(base, c->limits.max_memory_bytes, &c->budget) == GNIO_OK) {
+    c->alloc = gnio_budget_allocator(c->budget);
+    c->user_agent = gcu_allocator_malloc(c->alloc, agent_len + 1);
+    if (c->user_agent != NULL) {
+      memcpy(c->user_agent, agent, agent_len + 1);
+      result = make_dialer(c, config);
+    }
+  }
+  if (result != GHCLI_OK) {
+    (void)take_apart(c);
+    return result;
+  }
+  *out_client = c;
+  return GHCLI_OK;
+}
+
+GHCLI_Result ghcli_client_destroy(GHCLI_Client * client) {
+  if (client == NULL) {
+    return GHCLI_OK;
+  }
+  if (gcu_atomic_size_load(&client->request_count) != 0 ||
+      gcu_atomic_size_load(&client->connections) != 0 || !take_apart(client)) {
+    return GHCLI_ERR_REFUSED;
+  }
+  return GHCLI_OK;
+}

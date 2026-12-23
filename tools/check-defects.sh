@@ -797,7 +797,7 @@ plant fuzz-h1-end-lost src/engine/h1.c fuzz-replay \
     '  shut(h, GHCLI_ENGINE_ABORT);
   if (s != NULL) {' \
     '  shut(h, GHCLI_ENGINE_ABORT);
-  if (s != NULL && cause != GHCLI_ENGINE_CAUSE_CUT) {'
+  if (s != NULL && cause != GHCLI_CAUSE_CUT) {'
 
 plant fuzz-h1-cut-is-whole src/engine/h1.c fuzz-replay \
   'a whole response is whole' \
@@ -1142,8 +1142,8 @@ plant h1-expect-end-lost src/engine/h1.c testH1 \
 
 plant h1-expect-final-ignored src/engine/h1.c testH1 \
   'H1Expect.AFinalAnswerMeansNoContent @ h1-expect-final' \
-    '      (h->send == SEND_HOLD || head.status >= 300 || !h->keep)) {' \
-    '      (head.status >= 400 || !h->keep)) {'
+    '      (h->send == SEND_HOLD || head.status >= 300)) {' \
+    '      (head.status >= 400)) {'
 
 plant h1-stopped-kept src/engine/h1.c testH1 \
   'H1Expect.AFinalAnswerMeansNoContent @ h1-stopped-close' \
@@ -1154,13 +1154,18 @@ plant h1-stopped-kept src/engine/h1.c testH1 \
 
 plant h1-early-refusal-ignored src/engine/h1.c testH1 \
   'H1Early.ARefusalStopsTheContentAndIsReadWhole @ h1-early-refusal' \
-    'head.status >= 300 || !h->keep)) {' \
-    '!h->keep)) {'
+    '(h->send == SEND_HOLD || head.status >= 300)) {' \
+    'h->send == SEND_HOLD) {'
 
 plant h1-early-accept-stops src/engine/h1.c testH1 \
   'H1Early.AnAcceptanceDoesNot @ h1-early-accept' \
-    'head.status >= 300 || !h->keep)) {' \
-    'head.status >= 200 || !h->keep)) {'
+    'head.status >= 300)) {' \
+    'head.status >= 200)) {'
+
+plant h1-early-close-stops src/engine/h1.c testH1 \
+  'H1Early.AnAcceptanceDoesNot @ h1-early-accept' \
+    'head.status >= 300)) {' \
+    'head.status >= 300 || !h->keep)) {'
 
 plant h1-unsent-kept src/engine/h1.c testH1 \
   'H1Early.AnAnswerThatIsOverFirstEndsTheRequest @ h1-unsent' \
@@ -1192,7 +1197,7 @@ plant h1-window-old-clock src/engine/h1.c testH1 \
 
 plant h1-write-untimed src/engine/h1.c testH1 \
   'H1Time.EachWaitHasALimitOfItsOwn @ h1-clock' \
-    '    fail(h, GHCLI_ERR_IO, GHCLI_ENGINE_CAUSE_TIMEOUT, setting);' \
+    '    fail(h, GHCLI_ERR_IO, GHCLI_CAUSE_TIMEOUT, setting);' \
     '    h->wrote_ms = h->sent_ms = h->read_ms = e->now_ms;'
 
 plant h1-clock-misnamed src/engine/h1.c testH1 \
@@ -1235,6 +1240,180 @@ plant h1-method-leaks src/engine/h1.c testH1 \
     '  const GHTTP_Result r = set(q, copy);
   gcu_allocator_free(a, copy);' \
     '  const GHTTP_Result r = set(q, copy);'
+
+# ---- The client -------------------------------------------------------------------
+
+# The query is joined to the path by something else.
+plant client-query-mark-dropped src/client/request.c testClient \
+  'Client.AGetIsSentAndItsResponseTold @ request-as-sent' \
+    '    (void)put(b, "?", 1);' \
+    '    (void)put(b, "&", 1);'
+
+# A request that names its own User-Agent gets the client one as well.
+plant client-agent-twice src/client/request.c testClient \
+  'Client.TheUserAgentIsReplacedOrLeftOut @ agent-once' \
+    '    own = own && !is_user_agent(&o->fields[i]);' \
+    '    own = own && o->fields[i].name_len > 0;'
+
+# What was sent of the content is forgotten.
+plant client-body-place-lost src/client/request.c testClient \
+  'Client.ALargeBodyArrivesWhole @ body-carried' \
+    '  r->body_at += taken;' \
+    '  r->body_at = taken;'
+
+# Content is given back whether the application took it or not.
+plant client-content-consumed-itself src/client/request.c testClient \
+  'Client.AServerIsMadeToWaitForContentNobodyConsumes @ content-bounded' \
+    '    r->handler.on_content(r->user, r, data, len);
+' \
+    '    r->handler.on_content(r->user, r, data, len);
+    (void)ghcli_engine_consume(&r->stream, ghcli_now_ms(), len);
+'
+
+# The end of the connection overtakes octets that wait for room.
+plant client-eof-overtakes-held src/client/request.c testClient \
+  'Client.WhatArrivedBeforeAResetIsToldFirst @ held-before-eof' \
+    '  if (!r->ended && r->held_len == 0 && r->eof' \
+    '  if (!r->ended && r->eof'
+
+# A send tells of room before it says that there was none.
+plant client-room-inside src/client/request.c testClient \
+  'Client.RoomIsNeverToldFromInsideASend @ room-not-inside' \
+    '  } else if (r->sending) {' \
+    '  } else if (r->sending && r->depth == 0) {'
+
+# localhost is looked up.
+plant client-localhost-looked-up src/client/request.c testClient \
+  'ClientPlaces.LocalhostIsThisMachineWithoutALookup @ localhost-not-asked' \
+    '  if (is_localhost(u)) {' \
+    '  if (is_localhost(u) && u->port == 0) {'
+
+# A name that only ends in the letters is taken for this machine.
+plant client-localhost-any-suffix src/client/request.c testClient \
+  'ClientPlaces.LocalhostIsThisMachineWithoutALookup @ localhost-whole-label' \
+    '      (len == n || u->host[len - n - 1] == '\''.'\'');' \
+    '      len >= n;'
+
+# The address rule never reaches the dial.
+plant client-rule-not-passed src/client/request.c testClient \
+  'ClientPlaces.ARuleRefusesWhateverLeadsToThisMachine @ rule-applied' \
+    '  o.address_rule = r->ruled ? &r->rule : NULL;' \
+    '  o.address_rule = NULL;'
+
+# The rule of a request is not applied.
+plant client-request-rule-ignored src/client/request.c testClient \
+  'ClientPlaces.ARequestsRuleCanOnlyBeStricter @ request-rule-applied' \
+    '    r->rule.allow &= options->address_rule->allow;' \
+    '    r->rule.allow &= ~0u;'
+
+# The rule of a request replaces that of the client.
+plant client-request-rule-looser src/client/request.c testClient \
+  'ClientPlaces.ARequestsRuleCanOnlyBeStricter @ request-rule-not-looser' \
+    '    r->rule.allow &= options->address_rule->allow;' \
+    '    r->rule.allow = options->address_rule->allow;'
+
+# The answer of the allow callback is ignored.
+plant client-allow-not-asked src/client/request.c testClient \
+  'ClientPlaces.TheClientsCallbackRefusesAUrl @ allow-asked' \
+    '  if (c->allow != NULL && !c->allow(c->allow_user, r->url)) {' \
+    '  if (c->allow != NULL && c->allow(c->allow_user, r->url) < 0) {'
+
+# No timer is set for the time of the whole request.
+plant client-request-untimed src/client/request.c testClient \
+  'ClientLimits.EachTimeLimitIsNamed @ request-ms' \
+    '  if (r->engine != NULL && r->total_at < at) {' \
+    '  if (r->engine != NULL && r->total_at < at && at == 0) {'
+
+# One connection more than the limit.
+plant client-connections-uncapped src/client/request.c testClient \
+  'ClientLimits.ConnectionsAreCounted @ connections-capped' \
+    '  if (count_connection(r) > c->limits.max_connections) {' \
+    '  if (count_connection(r) > c->limits.max_connections + 1) {'
+
+# The end is told from inside the cancel.
+plant client-cancel-inside src/client/request.c testClient \
+  'ClientCancel.AnywhereItEndsOnceAndNeverInsideTheCall @ cancel-not-inside' \
+    '  if (r->started) {
+    r->canceled = 1;
+    result = post(r);
+  }
+  (void)GCU_MUTEX_UNLOCK(r->lock);
+' \
+    '  if (r->started) {
+    r->canceled = 1;
+    result = post(r);
+  }
+  (void)GCU_MUTEX_UNLOCK(r->lock);
+  if (r->begun && r->depth == 0) {
+    enter(r);
+    ghcli_request_fail(r, GHCLI_ERR_IO, GHCLI_CAUSE_CANCELED, NULL);
+    leave(r);
+  }
+'
+
+# A canceled request leaves its dial running.
+plant client-dial-not-canceled src/client/request.c testClient \
+  'ClientCancel.AnywhereItEndsOnceAndNeverInsideTheCall @ dial-canceled' \
+    '    (void)gnio_dial_cancel(dial);
+    unref(r);
+' \
+    '    (void)dial;
+'
+
+# Callbacks go on after a release.
+plant client-release-heard src/client/request.c testClient \
+  'ClientCancel.FromInsideACallback @ release-silences' \
+    '  return gcu_atomic_int_load(&r->silent) == 0;' \
+    '  return gcu_atomic_int_load(&r->silent) >= 0;'
+
+# A client is destroyed under a request that was not started.
+plant client-destroyed-in-use src/client/client.c testClient \
+  'ClientLife.AClientInUseIsNotDestroyed @ client-in-use' \
+    '  if (gcu_atomic_size_load(&client->request_count) != 0 ||
+      gcu' \
+    '  if (gcu'
+
+# A User-Agent may split the head.
+plant client-agent-unchecked src/client/client.c testClient \
+  'ClientRefuses.SettingsItCannotUse @ agent-checked' \
+    '      !ghttp_field_is_sendable("User-Agent", 10, agent, agent_len)) {' \
+    '      agent_len > 9999) {'
+
+# A request is not judged until it is sent.
+plant client-request-unchecked src/client/request.c testClient \
+  'ClientRefuses.RequestsThatCannotBeSent @ request-checked' \
+    '  return tunnel || !ghcli_engine_request_is_good(q) ? GHCLI_ERR_INVALID : GHCLI_OK;' \
+    '  return tunnel ? GHCLI_ERR_INVALID : GHCLI_OK;'
+
+# A fetch holds one octet more than it may.
+plant client-fetch-one-over src/client/fetch.c testClient \
+  'Fetch.CollectsAWholeResponse @ fetch-bounded' \
+    '  if (len > f->max - f->len) {' \
+    '  if (len > f->max + 1 - f->len) {'
+
+# A fetch without a bound is taken.
+plant client-fetch-zero-taken src/client/fetch.c testClient \
+  'Fetch.HasNoDefaultBound @ fetch-zero-refused' \
+    'options == NULL || max_bytes == 0 ||' \
+    'options == NULL ||'
+
+# A read loses an octet of what is left.
+plant client-fiber-read-short src/client/fiber.c testClient_fiber \
+  'ClientFiber.SendsAndReadsInOrder @ fiber-reads-all' \
+    '  f->at += n;
+  f->len -= n;' \
+    '  f->at += n;
+  f->len -= n + (f->len > n);'
+
+# A response cut short reads as a whole one.
+plant client-fiber-cut-hidden src/client/fiber.c testClient_fiber \
+  'ClientFiber.WhatArrivedIsReadBeforeTheFailure @ fiber-says-cut' \
+    '    return f->end.result;
+  }
+  const size_t n' \
+    '    return GHCLI_OK;
+  }
+  const size_t n'
 
 # ---- Run what was queued above ---------------------------------------------------
 

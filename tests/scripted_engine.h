@@ -68,7 +68,7 @@ inline void Run(const std::function<void()> & what) {
 /** End a stream as a protocol does: let go of it, and report. */
 inline void End(const GHCLI_Engine * e, GHCLI_EngineStream * stream,
     GHCLI_Result result = GHCLI_OK,
-    GHCLI_EngineCause cause = GHCLI_ENGINE_CAUSE_NONE,
+    GHCLI_Cause cause = GHCLI_CAUSE_NONE,
     GHCLI_Processed processed = GHCLI_PROCESSED_MAYBE) {
   Forget(Of(e), stream);
   GHCLI_EngineEnd end = {};

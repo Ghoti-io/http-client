@@ -215,7 +215,7 @@ TEST_F(EngineTest, TheReportsComeInOrderAndTheEndOnce) {
   EXPECT_EQ(t.log,
       "interim:103 interim:100 head:200 content:ab content:c trailers end ");
   EXPECT_EQ(t.end.result, GHCLI_OK);
-  EXPECT_EQ(t.end.cause, GHCLI_ENGINE_CAUSE_NONE);
+  EXPECT_EQ(t.end.cause, GHCLI_CAUSE_NONE);
   EXPECT_EQ(t.end.processed, GHCLI_PROCESSED_YES);
   EXPECT_EQ(e->internal_errors, 0u);
   EXPECT_EQ(e->stream_count, 0u);
@@ -248,7 +248,7 @@ TEST_F(EngineTest, AReportOutOfOrderEndsTheRequest) {
     EXPECT_EQ(t.log, is_late ? "head:200 trailers end " : "end ")
         << i << " [check: engine-order]";
     EXPECT_EQ(t.end.result, GHCLI_ERR_INTERNAL) << i;
-    EXPECT_EQ(t.end.cause, GHCLI_ENGINE_CAUSE_INTERNAL) << i;
+    EXPECT_EQ(t.end.cause, GHCLI_CAUSE_INTERNAL) << i;
     EXPECT_EQ(e->internal_errors, ++errors) << i;
   }
 }
@@ -270,10 +270,10 @@ TEST_F(EngineTest, TheEndSaysWhetherTheServerActed) {
       if (answered) {
         EXPECT_EQ(Head(t.stream, 200), 1);
       }
-      End(e, t.stream, GHCLI_ERR_IO, GHCLI_ENGINE_CAUSE_REFUSED,
+      End(e, t.stream, GHCLI_ERR_IO, GHCLI_CAUSE_REFUSED,
           GHCLI_PROCESSED_NO);
     });
-    EXPECT_EQ(t.end.cause, GHCLI_ENGINE_CAUSE_REFUSED);
+    EXPECT_EQ(t.end.cause, GHCLI_CAUSE_REFUSED);
     EXPECT_EQ(
         t.end.processed, answered ? GHCLI_PROCESSED_YES : GHCLI_PROCESSED_NO)
         << answered << " [check: engine-processed]";
@@ -299,7 +299,7 @@ TEST_F(EngineTest, ARequestCanBeCanceledInsideEachReport) {
       EXPECT_EQ(alive, 0) << where << " [check: engine-watch]";
     });
     EXPECT_EQ(t.ends, 1);
-    EXPECT_EQ(t.end.cause, GHCLI_ENGINE_CAUSE_CANCELED);
+    EXPECT_EQ(t.end.cause, GHCLI_CAUSE_CANCELED);
     EXPECT_EQ(e->stream_count, 0u);
   }
 }
@@ -308,7 +308,7 @@ TEST_F(EngineTest, AnEndInsideASendIsSeenByBoth) {
   Told t;
   ASSERT_EQ(Begin(t, Post(GHCLI_ENGINE_CONTENT_STREAMED)), GHCLI_OK);
   script.on_send = [&] {
-    End(e, t.stream, GHCLI_ERR_OOM, GHCLI_ENGINE_CAUSE_MEMORY);
+    End(e, t.stream, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY);
   };
   size_t taken = 9;
   (void)Send(t, "abc", 0, &taken);
@@ -356,7 +356,7 @@ TEST_F(EngineTest, DestroyingAnEngineEndsWhatIsInProgress) {
   e = nullptr;
   EXPECT_EQ(a.ends, 1) << "[check: engine-destroy]";
   EXPECT_EQ(b.ends, 1);
-  EXPECT_EQ(a.end.cause, GHCLI_ENGINE_CAUSE_CANCELED);
+  EXPECT_EQ(a.end.cause, GHCLI_CAUSE_CANCELED);
   EXPECT_EQ(script.stops, 1);
   ghcli_engine_destroy(nullptr);
 }
@@ -419,7 +419,7 @@ TEST_F(EngineTest, AProtocolThatTakesMoreThanItWasGivenIsStopped) {
   size_t taken = 0;
   EXPECT_EQ(Send(t, "abc", 0, &taken), GHCLI_ERR_INTERNAL)
       << "[check: engine-overtaken]";
-  EXPECT_EQ(t.end.cause, GHCLI_ENGINE_CAUSE_INTERNAL);
+  EXPECT_EQ(t.end.cause, GHCLI_CAUSE_INTERNAL);
 }
 
 TEST_F(EngineTest, TrailersFollowOnlyStreamedContent) {

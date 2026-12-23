@@ -1,0 +1,117 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Client.
+ *
+ * Ghoti.io HTTP Client is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Client is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file client.h
+ *
+ * The client: the settings requests are made with, and what they share.
+ *
+ * A client may be used from any thread, by requests on any number of event loops.
+ */
+
+#ifndef GHOTI_IO_GHCLI_CLIENT_H
+#define GHOTI_IO_GHCLI_CLIENT_H
+
+#include <ghoti.io/http-client/macros.h>
+
+#include <ghoti.io/http-client/allocator.h>
+#include <ghoti.io/http-client/core.h>
+#include <ghoti.io/http-client/limits.h>
+#include <ghoti.io/http-client/request.h>
+#include <ghoti.io/http-client/url.h>
+
+#include <ghoti.io/net/address.h>
+#include <ghoti.io/net/resolve.h>
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * @brief Whether a request may go to @p url.
+ *
+ * Called on the request's loop, from several loops at once, before the host is looked
+ * up. It sees the host's text and cannot judge where a name leads: that is what
+ * ::GHCLI_ClientConfig.address_rule is for.
+ *
+ * @return Nonzero to go on; 0 ends the request with ::GHCLI_CAUSE_POLICY.
+ */
+typedef int (*GHCLI_AllowFn)(void * user, const GHCLI_Url * url);
+
+/** @brief A client's settings. Set the defaults with ghcli_client_config_default(). */
+typedef struct GHCLI_ClientConfig {
+  /** Where everything is allocated, up to ::GHCLI_Limits.max_memory_bytes; NULL for
+   *  the default. It must be safe from any thread, and outlive the client. */
+  const GHCLI_Allocator * allocator;
+  GHCLI_Limits limits;     ///< How much.
+  GHCLI_Timeouts timeouts; ///< How long.
+  /**
+   * Where requests may go; copied. NULL, the default, allows every address, private
+   * ones too. **A program that fetches URLs others chose sets a rule of zero**, which
+   * allows public addresses only: such a URL can otherwise reach the program's own
+   * machine and network. Each address a name leads to is judged, and the connection
+   * goes to one that was; one refused address refuses the name.
+   */
+  const GNIO_AddressRule * address_rule;
+  GHCLI_AllowFn allow;     ///< Judges the URL itself; NULL allows every one.
+  void * allow_user;       ///< Passed to `allow`.
+  /** The `User-Agent` of requests that set none; copied. NULL is this library's name,
+   *  without a version; an empty string sends no such field. */
+  const char * user_agent;
+  /** Looks names up; NULL for the system's. Borrowed for the client's life, and
+   *  called on every loop that requests are started on. */
+  const GNIO_Resolver * resolver;
+} GHCLI_ClientConfig;
+
+/** @brief Set every field of @p config to its default; NULL does nothing. */
+GHCLI_API void ghcli_client_config_default(GHCLI_ClientConfig * config);
+
+/**
+ * @brief Make a client.
+ *
+ * @param config The settings; NULL for the defaults.
+ * @param out_client Receives the client; destroy it with ghcli_client_destroy().
+ * @return ::GHCLI_OK; ::GHCLI_ERR_INVALID for settings that ghcli_limits_validate() or
+ *         ghcli_timeouts_validate() refuses, or a `user_agent` that is no field value;
+ *         ::GHCLI_ERR_OOM.
+ */
+GHCLI_API GHCLI_Result ghcli_client_create(
+    const GHCLI_ClientConfig * config, GHCLI_Client ** out_client);
+
+/**
+ * @brief Destroy a client that nothing uses any more.
+ *
+ * Release every request and run their loops first. A connection or a lookup that is
+ * being given up holds the client a little longer than its request.
+ *
+ * @param client The client; NULL does nothing. No request is made with it from the
+ *        first call on.
+ * @return ::GHCLI_OK; ::GHCLI_ERR_REFUSED while something is left: run the loops
+ *         and call this again.
+ */
+GHCLI_API GHCLI_Result ghcli_client_destroy(GHCLI_Client * client);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // GHOTI_IO_GHCLI_CLIENT_H

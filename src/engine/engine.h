@@ -48,6 +48,7 @@
 #include <ghoti.io/http-client/allocator.h>
 #include <ghoti.io/http-client/core.h>
 #include <ghoti.io/http-client/limits.h>
+#include <ghoti.io/http-client/request.h>
 
 #include <ghoti.io/http/headers.h>
 #include <ghoti.io/http/rules.h>
@@ -68,13 +69,7 @@ typedef struct GHCLI_EngineStream GHCLI_EngineStream;
 // ---- A request ------------------------------------------------------------------
 
 /** @brief A field of a request. */
-typedef struct GHCLI_EngineField {
-  const char * name;
-  size_t name_len;
-  const char * value;
-  size_t value_len;
-  int sensitive; ///< Never put into a compression table (RFC 7541 section 7.1.3).
-} GHCLI_EngineField;
+typedef GHCLI_Field GHCLI_EngineField;
 
 /** @brief Whether a request has content. */
 typedef enum GHCLI_EngineContent {
@@ -107,48 +102,15 @@ typedef struct GHCLI_EngineRequest {
 // ---- What comes of it -------------------------------------------------------------
 
 /** @brief The head of a response, interim or final. */
-typedef struct GHCLI_EngineHead {
-  unsigned major; ///< The version: 1 or 2.
-  unsigned minor;
-  int status;
-  const char * reason; ///< As received; not zero-ended, never interpreted.
-  size_t reason_len;
-  const GHTTP_Headers * fields; ///< Valid during the report.
-  /** No more of the request's content is wanted: ghcli_engine_send() refuses it
-   *  from now on. The response still arrives whole. */
-  int content_stopped;
-} GHCLI_EngineHead;
-
-/** @brief Why a request ended without a whole response. */
-typedef enum GHCLI_EngineCause {
-  GHCLI_ENGINE_CAUSE_NONE = 0, ///< It has a whole response.
-  GHCLI_ENGINE_CAUSE_PROTOCOL, ///< The server broke the protocol.
-  GHCLI_ENGINE_CAUSE_CUT, ///< The connection ended inside the response, or before it.
-  GHCLI_ENGINE_CAUSE_LIMIT,    ///< The response is over a limit of ::GHCLI_Limits.
-  GHCLI_ENGINE_CAUSE_TIMEOUT,  ///< A time limit; the end says which.
-  GHCLI_ENGINE_CAUSE_REFUSED,  ///< The server refused or reset the stream.
-  GHCLI_ENGINE_CAUSE_CANCELED, ///< ghcli_engine_cancel(), or the engine destroyed.
-  GHCLI_ENGINE_CAUSE_MEMORY,   ///< An allocation failed.
-  GHCLI_ENGINE_CAUSE_INTERNAL  ///< A defect of this library.
-} GHCLI_EngineCause;
-
-/** @brief Whether the server acted on a request, as far as can be known. */
-typedef enum GHCLI_Processed {
-  /** It did not: nothing was sent, or it said so. Any request can be repeated. */
-  GHCLI_PROCESSED_NO = 0,
-  /** It may have. Only an idempotent request can be repeated. */
-  GHCLI_PROCESSED_MAYBE,
-  /** It did: some of a response arrived. */
-  GHCLI_PROCESSED_YES
-} GHCLI_Processed;
+typedef GHCLI_Head GHCLI_EngineHead;
 
 /** @brief The end of a request. */
 typedef struct GHCLI_EngineEnd {
   GHCLI_Result result;     ///< ::GHCLI_OK only for a whole response.
-  GHCLI_EngineCause cause; ///< Why not.
+  GHCLI_Cause cause; ///< Why not.
   GHCLI_Processed processed;
-  /** For ::GHCLI_ENGINE_CAUSE_TIMEOUT, the field of ::GHCLI_Timeouts; for
-   *  ::GHCLI_ENGINE_CAUSE_LIMIT, of ::GHCLI_Limits. Static; or NULL. */
+  /** For ::GHCLI_CAUSE_TIMEOUT, the field of ::GHCLI_Timeouts; for
+   *  ::GHCLI_CAUSE_LIMIT, of ::GHCLI_Limits. Static; or NULL. */
   const char * setting;
   uint32_t code; ///< The HTTP/2 error code of a reset stream, else 0.
 } GHCLI_EngineEnd;
@@ -344,6 +306,9 @@ GHCLI_Result ghcli_engine_output_consume(
 GHCLI_Result ghcli_engine_tick(GHCLI_Engine * engine, uint64_t now_ms);
 /** @brief When to call ghcli_engine_tick() at the latest. */
 uint64_t ghcli_engine_next_deadline(const GHCLI_Engine * engine);
+
+/** @brief Whether ghcli_engine_begin() would take @p request, on any engine. */
+int ghcli_engine_request_is_good(const GHCLI_EngineRequest * request);
 
 /** @brief How many more requests can be begun now. */
 size_t ghcli_engine_room(const GHCLI_Engine * engine);

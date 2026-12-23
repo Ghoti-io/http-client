@@ -160,7 +160,7 @@ static GHCLI_Processed processed(const H1 * h) {
 }
 
 static void fail(
-    H1 * h, GHCLI_Result r, GHCLI_EngineCause cause, const char * setting) {
+    H1 * h, GHCLI_Result r, GHCLI_Cause cause, const char * setting) {
   GHCLI_EngineStream * const s = h->stream;
   const GHCLI_EngineEnd end = {
       .result = r, .cause = cause, .processed = processed(h), .setting = setting};
@@ -172,11 +172,11 @@ static void fail(
 
 static void fail_http(H1 * h, GHTTP_Result r) {
   const char * setting = NULL;
-  GHCLI_EngineCause cause = GHCLI_ENGINE_CAUSE_PROTOCOL;
+  GHCLI_Cause cause = GHCLI_CAUSE_PROTOCOL;
   if (r == GHTTP_ERR_OOM) {
-    cause = GHCLI_ENGINE_CAUSE_MEMORY;
+    cause = GHCLI_CAUSE_MEMORY;
   } else if (r == GHTTP_ERR_LIMIT) {
-    cause = GHCLI_ENGINE_CAUSE_LIMIT;
+    cause = GHCLI_CAUSE_LIMIT;
     switch (ghttp_parser_limit_cap(h->parser)) {
     case GHTTP_LIMIT_MAX_BODY_BYTES:
     case GHTTP_LIMIT_MAX_CHUNK_SIZE:
@@ -191,7 +191,7 @@ static void fail_http(H1 * h, GHTTP_Result r) {
       break;
     }
   } else if (r != GHTTP_ERR_CORRUPT && r != GHTTP_ERR_UNSUPPORTED) {
-    cause = GHCLI_ENGINE_CAUSE_INTERNAL;
+    cause = GHCLI_CAUSE_INTERNAL;
   }
   fail(h, result_of(r), cause, setting);
 }
@@ -514,12 +514,12 @@ static void take_head(GHCLI_Engine * e, H1 * h) {
   head.reason_len = head.reason == NULL ? 0 : strlen(head.reason);
   if (head.status < 200) {
     if (++h->interims > e->limits.max_interim_responses) {
-      fail(h, GHCLI_ERR_LIMIT, GHCLI_ENGINE_CAUSE_LIMIT, "max_interim_responses");
+      fail(h, GHCLI_ERR_LIMIT, GHCLI_CAUSE_LIMIT, "max_interim_responses");
       return;
     }
     if (head.status == 101) {
       // Nothing asked for another protocol (RFC 9110 section 15.2.2).
-      fail(h, GHCLI_ERR_CORRUPT, GHCLI_ENGINE_CAUSE_PROTOCOL, NULL);
+      fail(h, GHCLI_ERR_CORRUPT, GHCLI_CAUSE_PROTOCOL, NULL);
       return;
     }
     h->interim = 1;
@@ -538,7 +538,7 @@ static void take_head(GHCLI_Engine * e, H1 * h) {
     size_t other = 0;
     count_elements(fields, "Transfer-Encoding", "chunked", &chunked, &other);
     if (other > 0) {
-      fail(h, GHCLI_ERR_UNSUPPORTED, GHCLI_ENGINE_CAUSE_PROTOCOL, NULL);
+      fail(h, GHCLI_ERR_UNSUPPORTED, GHCLI_CAUSE_PROTOCOL, NULL);
       return;
     }
   }
@@ -548,12 +548,12 @@ static void take_head(GHCLI_Engine * e, H1 * h) {
       persists(fields, (int)head.minor) && framing != GHTTP_FRAMING_CLOSE;
   h->counted = framing == GHTTP_FRAMING_NONE || framing == GHTTP_FRAMING_LENGTH;
   h->left = framing == GHTTP_FRAMING_LENGTH ? declared_length(fields) : 0;
-  // An answer before the content was sent. If it refuses the content, or the
-  // connection closes, the rest has no reader (RFC 9112 section 9.5); while a 100
-  // was waited for, none may follow (RFC 9110 section 10.1.1). Otherwise a server
-  // may answer while it reads, and stopping would cut the content short.
+  // An answer before the content was sent. If it refuses the content, the rest has no
+  // reader (RFC 9112 section 9.5); while a 100 was waited for, none may follow (RFC 9110
+  // section 10.1.1). Otherwise a server may answer while it reads, and stopping would
+  // cut the content short. That it will close is no refusal: it closes after both.
   if (h->stream != NULL && !h->sent &&
-      (h->send == SEND_HOLD || head.status >= 300 || !h->keep)) {
+      (h->send == SEND_HOLD || head.status >= 300)) {
     h->stopped = 1;
     h->send = SEND_DONE;
     drop_output(h);
@@ -621,7 +621,7 @@ static void h1_feed(
     if (!h->touched && !h->discarding) {
       if (off < len) {
         // The same, though a request has begun: the server has not seen it.
-        fail(h, GHCLI_ERR_CORRUPT, GHCLI_ENGINE_CAUSE_PROTOCOL, NULL);
+        fail(h, GHCLI_ERR_CORRUPT, GHCLI_CAUSE_PROTOCOL, NULL);
       }
       break;
     }
@@ -672,7 +672,7 @@ static void h1_eof(GHCLI_Engine * e, int clean) {
   } else {
     // RFC 9112 section 8. Without TLS's close_notify the end may be anyone's
     // (section 9.8).
-    fail(h, GHCLI_ERR_IO, GHCLI_ENGINE_CAUSE_CUT, NULL);
+    fail(h, GHCLI_ERR_IO, GHCLI_CAUSE_CUT, NULL);
   }
 }
 
@@ -770,7 +770,7 @@ static void h1_tick(GHCLI_Engine * e) {
     // RFC 9110 section 10.1.1: a client does not wait for ever for a 100.
     (void)release(e, h);
   } else {
-    fail(h, GHCLI_ERR_IO, GHCLI_ENGINE_CAUSE_TIMEOUT, setting);
+    fail(h, GHCLI_ERR_IO, GHCLI_CAUSE_TIMEOUT, setting);
   }
 }
 

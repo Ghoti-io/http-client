@@ -52,6 +52,7 @@ typedef enum {
   GHCLI_ERR_OOM,         ///< The allocator returned NULL.
   GHCLI_ERR_INVALID,     ///< A caller-supplied argument is wrong.
   GHCLI_ERR_INTERNAL,    ///< The library's own invariant failed; a bug.
+  GHCLI_ERR_REFUSED,     ///< A rule or the state of things does not allow it.
   GHCLI_RESULT_COUNT     ///< Number of result codes; not itself one.
 } GHCLI_Result;
 

@@ -1,0 +1,74 @@
+#!/bin/sh
+# Start the three servers on 127.0.0.1, at the ports NGINX_PORT, APACHE_PORT and GO_PORT,
+# and stay until told to stop. With --versions, print what each says it is instead.
+set -eu
+if [ "${1:-}" = --versions ]; then
+  printf 'nginx\t%s\n' "$(dpkg-query -W -f '${Version}' nginx)"
+  printf 'apache2\t%s\n' "$(dpkg-query -W -f '${Version}' apache2)"
+  printf 'go\t%s\n' "$(goserver --version)"
+  exit 0
+fi
+W=/tmp/peers
+mkdir -p $W/files $W/cgi $W/nginx
+printf 'hello\n' > $W/files/small.txt
+: > $W/files/empty.txt
+# 5 MiB that repeats at no power of two, as interop.py makes it too.
+awk 'BEGIN { for (i = 0; i < 5242880 / 8; i++) printf "%07d\n", i % 9999991 }' \
+  > $W/files/big.bin
+printf '<!--#echo var="request_method" --> ends with the connection\n' > $W/files/close.shtml
+cat > $W/cgi/echo <<'CGI'
+#!/bin/sh
+printf 'Content-Type: application/octet-stream\r\nX-Method: %s\r\n\r\n' "$REQUEST_METHOD"
+# Read whole first: httpd does not read what a program writes until it has given it all
+# the content, and both would wait.
+F=$(mktemp)
+cat > "$F"
+cat "$F"
+rm "$F"
+CGI
+chmod 755 $W/cgi/echo
+cat > $W/nginx.conf <<NGINX
+daemon off;
+pid $W/nginx/pid;
+error_log stderr;
+worker_processes 1;
+events { worker_connections 64; }
+http {
+  access_log off;
+  client_body_temp_path $W/nginx/body;
+  proxy_temp_path $W/nginx/proxy;
+  fastcgi_temp_path $W/nginx/fastcgi;
+  uwsgi_temp_path $W/nginx/uwsgi;
+  scgi_temp_path $W/nginx/scgi;
+  server {
+    listen 127.0.0.1:$NGINX_PORT;
+    root $W/files;
+    client_max_body_size 1k;
+    location /nothing { return 204; }
+    location /moved { return 302 /small.txt; }
+    location /close.shtml { ssi on; ssi_types *; chunked_transfer_encoding off; }
+  }
+}
+NGINX
+cat > $W/apache.conf <<APACHE
+ServerRoot $W
+ServerName localhost
+PidFile $W/apache.pid
+Listen 127.0.0.1:$APACHE_PORT
+ErrorLog /dev/stderr
+LoadModule mpm_event_module /usr/lib/apache2/modules/mod_mpm_event.so
+LoadModule authz_core_module /usr/lib/apache2/modules/mod_authz_core.so
+LoadModule alias_module /usr/lib/apache2/modules/mod_alias.so
+LoadModule cgid_module /usr/lib/apache2/modules/mod_cgid.so
+ScriptSock $W/cgid.sock
+DocumentRoot $W/files
+ScriptAlias /cgi/ $W/cgi/
+<Directory $W>
+  Require all granted
+</Directory>
+APACHE
+nginx -c $W/nginx.conf &
+apache2 -f $W/apache.conf -DFOREGROUND &
+goserver "$GO_PORT" &
+trap 'exit 0' TERM INT
+wait

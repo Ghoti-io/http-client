@@ -295,7 +295,7 @@ TEST(H1Response, ByTheEndOfTheConnectionIfThatIsAProperOne) {
   o = Answer(text, "GET", 1, 0);
   EXPECT_EQ(o.content, "hi");
   EXPECT_EQ(o.end.result, GHCLI_ERR_IO) << "[check: h1-eof-unclean]";
-  EXPECT_EQ(o.end.cause, GHCLI_ENGINE_CAUSE_CUT);
+  EXPECT_EQ(o.end.cause, GHCLI_CAUSE_CUT);
 }
 
 TEST(H1Response, WithItsHeadWhereThereIsNoContent) {
@@ -333,7 +333,7 @@ TEST(H1Response, CutShortIsAnErrorAndKeepsWhatArrived) {
     EXPECT_EQ(o.log, c.log) << c.text;
     EXPECT_EQ(o.content, c.content) << c.text;
     EXPECT_EQ(o.end.result, GHCLI_ERR_IO) << c.text << " [check: h1-cut]";
-    EXPECT_EQ(o.end.cause, GHCLI_ENGINE_CAUSE_CUT) << c.text;
+    EXPECT_EQ(o.end.cause, GHCLI_CAUSE_CUT) << c.text;
     EXPECT_EQ(o.end.processed, c.processed)
         << c.text << " [check: h1-answered]";
     EXPECT_FALSE(o.usable);
@@ -364,7 +364,7 @@ TEST(H1Response, WhatIsWrongIsAnErrorAndTheConnectionIsNotUsedAgain) {
     const Outcome o = Answer(c.text);
     EXPECT_EQ(o.log, "end ") << c.text << " [check: h1-refused]";
     EXPECT_EQ(o.end.result, c.result) << c.text;
-    EXPECT_EQ(o.end.cause, GHCLI_ENGINE_CAUSE_PROTOCOL) << c.text;
+    EXPECT_EQ(o.end.cause, GHCLI_CAUSE_PROTOCOL) << c.text;
     EXPECT_EQ(o.closing, GHCLI_ENGINE_ABORT) << c.text;
   }
 }
@@ -397,7 +397,7 @@ TEST(H1Response, ALimitIsNamed) {
     w.Feed(c.text);
     ASSERT_EQ(t.ends, 1) << c.setting << " [check: h1-limit]";
     EXPECT_EQ(t.end.result, GHCLI_ERR_LIMIT);
-    EXPECT_EQ(t.end.cause, GHCLI_ENGINE_CAUSE_LIMIT);
+    EXPECT_EQ(t.end.cause, GHCLI_CAUSE_LIMIT);
     EXPECT_STREQ(t.end.setting, c.setting) << "[check: h1-limit-name]";
   }
 }
@@ -598,7 +598,7 @@ TEST(H1Expect, AFinalAnswerMeansNoContent) {
 
 TEST(H1Early, ARefusalStopsTheContentAndIsReadWhole) {
   for (const char * head : {"413 Content Too Large\r\n", "303 See Other\r\n",
-           "200 OK\r\nConnection: close\r\n"}) {
+           "400 Bad Request\r\nConnection: close\r\n"}) {
     Wire w;
     Told t;
     ASSERT_EQ(w.Begin(t, Post(GHCLI_ENGINE_CONTENT_LENGTH, 9)), GHCLI_OK);
@@ -616,21 +616,26 @@ TEST(H1Early, ARefusalStopsTheContentAndIsReadWhole) {
 }
 
 // A server may answer while it reads: stopping would cut the content short.
+// One that will close afterwards may do so too.
 TEST(H1Early, AnAcceptanceDoesNot) {
-  Wire w;
-  Told t;
-  ASSERT_EQ(w.Begin(t, Post(GHCLI_ENGINE_CONTENT_STREAMED)), GHCLI_OK);
-  w.Sent();
-  w.Feed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n");
-  EXPECT_EQ(t.stopped, 0) << "[check: h1-early-accept]";
-  EXPECT_EQ(ghcli_engine_next_deadline(w.e), GHCLI_NO_DEADLINE)
-      << "the server may be waiting for the application";
-  EXPECT_EQ(w.Send(t, "b", 1), 1u);
-  EXPECT_EQ(w.Sent(), "1\r\nb\r\n0\r\n\r\n");
-  EXPECT_NE(ghcli_engine_next_deadline(w.e), GHCLI_NO_DEADLINE);
-  w.Feed("1\r\nb\r\n0\r\n\r\n");
-  EXPECT_EQ(t.content, "ab");
-  EXPECT_TRUE(w.Usable());
+  for (const char * close : {"", "Connection: close\r\n"}) {
+    Wire w;
+    Told t;
+    ASSERT_EQ(w.Begin(t, Post(GHCLI_ENGINE_CONTENT_STREAMED)), GHCLI_OK);
+    w.Sent();
+    w.Feed(std::string("HTTP/1.1 200 OK\r\n") + close +
+        "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n");
+    EXPECT_EQ(t.stopped, 0) << close << "[check: h1-early-accept]";
+    EXPECT_EQ(ghcli_engine_next_deadline(w.e), GHCLI_NO_DEADLINE)
+        << "the server may be waiting for the application";
+    EXPECT_EQ(w.Send(t, "b", 1), 1u);
+    EXPECT_EQ(w.Sent(), "1\r\nb\r\n0\r\n\r\n");
+    EXPECT_NE(ghcli_engine_next_deadline(w.e), GHCLI_NO_DEADLINE);
+    w.Feed("1\r\nb\r\n0\r\n\r\n");
+    EXPECT_EQ(t.content, "ab");
+    EXPECT_EQ(t.end.result, GHCLI_OK);
+    EXPECT_EQ(w.Usable(), *close == '\0');
+  }
 }
 
 TEST(H1Early, AnAnswerThatIsOverFirstEndsTheRequest) {
@@ -709,7 +714,7 @@ TEST(H1Time, EachWaitHasALimitOfItsOwn) {
     w.Wait(c.until(w, t));
     ASSERT_EQ(t.ends, 1) << c.setting << " [check: h1-clock]";
     EXPECT_EQ(t.end.result, GHCLI_ERR_IO);
-    EXPECT_EQ(t.end.cause, GHCLI_ENGINE_CAUSE_TIMEOUT);
+    EXPECT_EQ(t.end.cause, GHCLI_CAUSE_TIMEOUT);
     EXPECT_STREQ(t.end.setting, c.setting) << "[check: h1-clock-name]";
     EXPECT_EQ(w.Closing(), GHCLI_ENGINE_ABORT);
   }

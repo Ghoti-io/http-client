@@ -48,6 +48,8 @@ const char * ghcli_result_string(GHCLI_Result result) {
     return "Invalid argument";
   case GHCLI_ERR_INTERNAL:
     return "Internal error";
+  case GHCLI_ERR_REFUSED:
+    return "Refused";
   case GHCLI_RESULT_COUNT:
     break;
   }

@@ -83,7 +83,7 @@ void ghcli_engine_report_end(
     // A response without a head is none.
     e->internal_errors++;
     told.result = GHCLI_ERR_INTERNAL;
-    told.cause = GHCLI_ENGINE_CAUSE_INTERNAL;
+    told.cause = GHCLI_CAUSE_INTERNAL;
     told.processed = GHCLI_PROCESSED_MAYBE;
   }
   if (s->phase != GHCLI_ENGINE_PHASE_WAITING) {
@@ -109,7 +109,7 @@ static int out_of_order(GHCLI_EngineStream * s) {
   e->internal_errors++;
   (void)e->ops->cancel(e, s);
   const GHCLI_EngineEnd end = {.result = GHCLI_ERR_INTERNAL,
-      .cause = GHCLI_ENGINE_CAUSE_INTERNAL,
+      .cause = GHCLI_CAUSE_INTERNAL,
       .processed = GHCLI_PROCESSED_MAYBE};
   ghcli_engine_report_end(s, &end);
   return 0;
@@ -228,7 +228,7 @@ static void cancel_stream(GHCLI_EngineStream * s) {
   GHCLI_Engine * e = s->engine;
   const GHCLI_Processed processed = e->ops->cancel(e, s);
   const GHCLI_EngineEnd end = {.result = GHCLI_ERR_IO,
-      .cause = GHCLI_ENGINE_CAUSE_CANCELED,
+      .cause = GHCLI_CAUSE_CANCELED,
       .processed = processed};
   ghcli_engine_report_end(s, &end);
 }
@@ -391,7 +391,7 @@ static int is_visible(const char * s, size_t n) {
   return 1;
 }
 
-static int is_good(const GHCLI_EngineRequest * q) {
+int ghcli_engine_request_is_good(const GHCLI_EngineRequest * q) {
   // A method is a token, as the name of a field is.
   if (!ghttp_field_is_sendable(q->method, q->method_len, NULL, 0) ||
       q->scheme == NULL ||
@@ -440,7 +440,8 @@ GHCLI_Result ghcli_engine_begin(GHCLI_Engine * e, uint64_t now_ms,
     GHCLI_EngineStream * s, const GHCLI_EngineHandler * handler, void * user,
     const GHCLI_EngineRequest * request) {
   if (e == NULL || s == NULL || s->engine != NULL || request == NULL ||
-      !handler_is_whole(handler) || !is_good(request) || !set_time(e, now_ms)) {
+      !handler_is_whole(handler) || !ghcli_engine_request_is_good(request) ||
+      !set_time(e, now_ms)) {
     return GHCLI_ERR_INVALID;
   }
   if (ghcli_engine_room(e) == 0) {
