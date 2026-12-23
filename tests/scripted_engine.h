@@ -152,6 +152,7 @@ inline const GHCLI_EngineOps * Ops() {
         Forget(Of(e), stream);
         return GHCLI_PROCESSED_MAYBE;
       },
+      /* tunnels */ [](const GHCLI_Engine *) { return 0; },
       /* reusable */ [](const GHCLI_Engine * e) { return Of(e).reusable; },
       /* drain */ [](GHCLI_Engine * e) { Of(e).log += "drain "; },
       /* closing */ [](const GHCLI_Engine * e) { return Of(e).closing; }};

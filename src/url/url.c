@@ -29,6 +29,7 @@
 #include <ghoti.io/http-client/macros.h>
 
 #include <ghoti.io/http-client/url.h>
+#include <ghoti.io/http-client/websocket.h>
 
 #include <ghoti.io/cutil/allocator.h>
 #include <ghoti.io/cutil/socket.h>
@@ -506,7 +507,8 @@ static GHCLI_Result make_own(GHCLI_Scheme scheme, const Parts * parts,
       : make(scheme, &authority, none, parts, lenient, allocator, out_url);
 }
 
-GHCLI_Result ghcli_url_parse(const char * text, size_t len,
+// Read a whole URL, or with @p ws that of a WebSocket.
+static GHCLI_Result parse(const char * text, size_t len, int ws,
     const GHCLI_Allocator * allocator, GHCLI_Url ** out_url) {
   if (text == NULL || out_url == NULL) {
     return GHCLI_ERR_INVALID;
@@ -515,12 +517,30 @@ GHCLI_Result ghcli_url_parse(const char * text, size_t len,
     return GHCLI_ERR_LIMIT;
   }
   Parts parts;
-  if (!split((Text){text, len}, &parts) || parts.scheme.s == NULL) {
+  if (!split((Text){text, len}, &parts) || parts.scheme.s == NULL ||
+      (ws && parts.fragment.s != NULL)) {
     return GHCLI_ERR_INVALID;
   }
-  GHCLI_Scheme scheme;
-  const GHCLI_Result r = read_scheme(parts.scheme, &scheme);
-  return r != GHCLI_OK ? r : make_own(scheme, &parts, 0, allocator, out_url);
+  GHCLI_Scheme scheme = GHCLI_SCHEME_HTTP;
+  if (ws && text_is(parts.scheme, "wss")) {
+    scheme = GHCLI_SCHEME_HTTPS;
+  } else if (!ws || !text_is(parts.scheme, "ws")) {
+    const GHCLI_Result r = read_scheme(parts.scheme, &scheme);
+    if (r != GHCLI_OK) {
+      return r;
+    }
+  }
+  return make_own(scheme, &parts, 0, allocator, out_url);
+}
+
+GHCLI_Result ghcli_url_parse(const char * text, size_t len,
+    const GHCLI_Allocator * allocator, GHCLI_Url ** out_url) {
+  return parse(text, len, 0, allocator, out_url);
+}
+
+GHCLI_Result ghcli_ws_url_parse(const char * text, size_t len,
+    const GHCLI_Allocator * allocator, GHCLI_Url ** out_url) {
+  return parse(text, len, 1, allocator, out_url);
 }
 
 GHCLI_Result ghcli_url_resolve(const GHCLI_Url * base, const char * reference,

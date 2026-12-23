@@ -5,7 +5,8 @@
 # SQUID_DIGEST_PORT, for a, and over TLS at SQUID_TLS_PORT, tinyproxy at TINYPROXY_PORT, for a,
 # Dante at DANTE_PORT and microsocks at MICROSOCKS_PORT, for a; Caddy at CADDY_PORT, httpbin at HTTPBIN_PORT, and the Go server once more, as
 # another origin, at GO_OTHER_PORT; nghttpd over TLS at NGHTTPD_PORT and without at NGHTTPD_PLAIN_PORT; and a TLS
-# server for each word of TLS_SERVERS; and stay until told to stop. With --versions, print what each says it is instead.
+# server for each word of TLS_SERVERS; HAProxy at HAPROXY_PORT and nghttpx at NGHTTPX_PORT, over
+# TLS, in front of the server at BEHIND_PORT; and stay until told to stop. With --versions, print what each says it is instead.
 #
 # A word is PROGRAM/CERTIFICATE[+12][+asks]:PORT. PROGRAM is openssl or gnutls, CERTIFICATE a
 # name in /certs (tests/data/tls), +12 speaks TLS 1.2 only, and +asks requires a certificate of
@@ -18,7 +19,7 @@ if [ "${1:-}" = --versions ]; then
   printf 'go\t%s\n' "$(goserver --version)"
   printf 'openssl\t%s\n' "$(dpkg-query -W -f '${Version}' openssl)"
   for p in gnutls-bin libnginx-mod-http-brotli-filter caddy python3-httpbin curl \
-      squid-openssl tinyproxy-bin dante-server microsocks; do
+      squid-openssl tinyproxy-bin dante-server microsocks haproxy nghttp2-proxy; do
     printf '%s\t%s\n' "$p" "$(dpkg-query -W -f '${Version}' "$p")"
   done
   exit 0
@@ -228,7 +229,26 @@ client pass { from: 0/0 to: 0/0 }
 socks block { from: 0/0 to: 0/0 port = 9 }
 socks pass { from: 0/0 to: 0/0 }
 DANTE
+cat $W/server.pem $W/server.key > $W/both.pem
+cat > $W/haproxy.cfg <<HAPROXY
+global
+  maxconn 200
+defaults
+  mode http
+  timeout connect 5s
+  timeout client 60s
+  timeout server 60s
+  timeout tunnel 600s
+frontend f
+  bind 127.0.0.1:$HAPROXY_PORT ssl crt $W/both.pem alpn h2,http/1.1
+  default_backend b
+backend b
+  server s 127.0.0.1:$BEHIND_PORT
+HAPROXY
 nginx -c $W/nginx.conf &
+haproxy -db -f $W/haproxy.cfg &
+nghttpx --conf=/dev/null --workers=1 --errorlog-file=/dev/stderr --frontend="127.0.0.1,$NGHTTPX_PORT" \
+  --backend="127.0.0.1,$BEHIND_PORT" $W/server.key $W/server.pem &
 squid -N -f $W/squid-open.conf &
 squid -N -f $W/squid-digest.conf &
 tinyproxy -d -c $W/tinyproxy.conf &

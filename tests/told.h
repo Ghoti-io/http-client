@@ -106,6 +106,17 @@ inline GHCLI_EngineRequest Get() {
   return q;
 }
 
+/** Ask for a WebSocket, in HTTP/2 when @p two. */
+inline GHCLI_EngineRequest Upgrade(bool two = false) {
+  GHCLI_EngineRequest q = Get();
+  q.upgrade = "websocket";
+  if (two) {
+    q.method = "CONNECT";
+    q.method_len = 7;
+  }
+  return q;
+}
+
 inline GHCLI_EngineRequest Post(GHCLI_EngineContent content, uint64_t length = 0) {
   GHCLI_EngineRequest q = Get();
   q.method = "POST";

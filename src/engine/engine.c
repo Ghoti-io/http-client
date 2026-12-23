@@ -179,6 +179,12 @@ int ghcli_engine_report_room(GHCLI_EngineStream * s) {
   return unwatch(s, &w);
 }
 
+void ghcli_engine_open_tunnel(GHCLI_EngineStream * s) {
+  s->tunnel = 1;
+  s->sending = 1;
+  s->streamed = 0; // no trailers
+}
+
 void ghcli_engine_stop_sending(GHCLI_EngineStream * s) {
   s->sending = 0;
   s->short_taken = 0;
@@ -190,7 +196,7 @@ static int ops_are_whole(const GHCLI_EngineOps * o) {
   return o != NULL && o->start && o->stop && o->feed && o->eof && o->wants_read &&
       o->output && o->output_consume && o->tick && o->next_deadline && o->room &&
       o->begin && o->send && o->trailers && o->consume && o->cancel &&
-      o->reusable && o->drain && o->closing;
+      o->tunnels && o->reusable && o->drain && o->closing;
 }
 
 GHCLI_Result ghcli_engine_create(const GHCLI_EngineOps * ops, void * config,
@@ -344,6 +350,10 @@ size_t ghcli_engine_room(const GHCLI_Engine * e) {
   return e == NULL || e->draining ? 0 : e->ops->room(e);
 }
 
+int ghcli_engine_tunnels(const GHCLI_Engine * e) {
+  return e == NULL || e->draining ? 0 : e->ops->tunnels(e);
+}
+
 int ghcli_engine_reusable(const GHCLI_Engine * e) {
   return e != NULL && !e->draining && e->ops->reusable(e);
 }
@@ -414,6 +424,10 @@ int ghcli_engine_request_is_good(const GHCLI_EngineRequest * q) {
       !is_visible(q->authority, q->authority_len) ||
       !is_visible(q->target, q->target_len) ||
       (q->fields == NULL && q->field_count != 0)) {
+    return 0;
+  }
+  // Its name is checked where it is written.
+  if (q->upgrade != NULL && q->content != GHCLI_ENGINE_CONTENT_NONE) {
     return 0;
   }
   switch (q->content) {

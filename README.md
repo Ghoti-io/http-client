@@ -2,12 +2,11 @@
 
 Make HTTP requests from a C program, on an event loop.
 
-It speaks HTTP/1.1 and HTTP/2, with or without TLS. It is written in C17, works from C++, and is part of the
-[Ghoti.io suite](https://github.com/Ghoti-io/suite).
+It speaks HTTP/1.1, HTTP/2 and WebSocket, with or without TLS. It is written in C17, works from
+C++, and is part of the [Ghoti.io suite](https://github.com/Ghoti-io/suite).
 
 ## What's planned
 
-- WebSocket.
 - Cookies and a cache.
 
 It is built on [HTTP](https://github.com/Ghoti-io/http),
@@ -39,6 +38,9 @@ The library has not had its first release, so all of this can still change.
 - Proxies: HTTP, HTTP over TLS, and SOCKS5, one or several in a row, chosen by rules, by a
   function of yours, or by the usual environment variables, in
   [`proxy.h`](include/ghoti.io/http-client/proxy.h). None is used unless you say so.
+- WebSockets, over HTTP/1.1 or as a stream of an HTTP/2 connection, with pings, limits and
+  the closing handshake done for you, in
+  [`websocket.h`](include/ghoti.io/http-client/websocket.h).
 - A small response in one call: `ghcli_fetch()` in
   [`fetch.h`](include/ghoti.io/http-client/fetch.h).
 - The same from a fiber, with calls that wait, in

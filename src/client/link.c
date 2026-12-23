@@ -726,6 +726,23 @@ int ghcli_link_is_allowed(const GHCLI_Url * u, const GNIO_AddressRule * rule) {
   return address_of(u, &one) == GCU_SOCKET_OK && gnio_address_allowed(rule, &one);
 }
 
+void ghcli_link_place(const GHCLI_Link * l, char place[GCU_SOCKET_ADDRESS_STRING_MAX]) {
+  place[0] = '\0';
+  if (l->way == NULL) {
+    (void)gcu_socket_address_format(
+        &l->report.peer, place, GCU_SOCKET_ADDRESS_STRING_MAX);
+  }
+}
+
+void ghcli_link_url_place(
+    const GHCLI_Url * u, char place[GCU_SOCKET_ADDRESS_STRING_MAX]) {
+  GCU_Socket_Address one;
+  place[0] = '\0';
+  if (u->host_kind != GHCLI_HOST_NAME && address_of(u, &one) == GCU_SOCKET_OK) {
+    (void)gcu_socket_address_format(&one, place, GCU_SOCKET_ADDRESS_STRING_MAX);
+  }
+}
+
 static GNIO_Result dial_url(GHCLI_Link * l, const GNIO_DialOptions * o) {
   const GHCLI_Url * u = l->url;
   GNIO_Dialer * dialer = l->client->dialer;

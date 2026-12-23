@@ -2,7 +2,7 @@
 
 **Status:** design. *What exists*, *Settings*, *URLs*, *Engines*,
 and the sections from *HTTP/1.1* to *TLS* describe the code. *Scope* also names what is
-planned and not written yet: WebSocket and HTTP/3.
+planned and not written yet: HTTP/3.
 
 ## Purpose
 
@@ -58,6 +58,7 @@ that first follows it.
 | RFC 3986 | how a URL is read, resolved and written |
 | RFC 1952, 7932, 8878, 9659 | gzip, brotli, zstd, and the largest window of zstd in HTTP |
 | RFC 6066 | the name a TLS client says it wants |
+| RFC 6455, 7692, 8441 | WebSockets, their compression, and over HTTP/2 |
 | RFC 6750, 7616, 7617, 8187 | Bearer, Digest and Basic, and how Digest writes a name in Unicode |
 | RFC 6761 | what `localhost` means |
 | RFC 7541 | which fields HTTP/2 must not compress |
@@ -130,6 +131,7 @@ build.
 - What stands between a request and the exchanges it takes: *Redirects*, *Decoding* and
   *Authentication*.
 - Proxies, by rules, by a function or as the environment says (*Proxies*).
+- WebSockets, `GHCLI_WebSocket`, over either version (*WebSockets*).
 - Unit tests of all of the above; fuzz harnesses for the URL reader,
   `tests/fuzz/fuzz_url.cpp`, the two engines, `fuzz_h1_client.cpp` and `fuzz_h2_client.cpp`,
   the decoding of content, `fuzz_decode.cpp`, challenges with the answers to them,
@@ -137,9 +139,8 @@ build.
   gates `make test` runs.
 - `make check-interop` runs the client against nginx, Apache httpd, Go's `net/http`,
   nghttpd, Caddy, httpbin, the test servers of OpenSSL and GnuTLS, and
-  `http-server`'s echo example, directly and through Squid, tinyproxy, Dante and
-  microsocks, alone and one after another, and compares the redirects it follows with
-  curl's. All but the echo example are in one image, built by `make interop-build` from pins in `tools/oracle/containers`. It is not part of
+  `http-server`'s echo example, and compares the redirects it follows with curl's. All but the last are in one image, built by
+  `make interop-build` from pins in `tools/oracle/containers`. It is not part of
   `make test`, because it needs a container engine. It fails when the image is missing or
   is not as pinned, and after the servers are stopped it requires that a case of each
   fails.
@@ -172,6 +173,7 @@ never be the one reached.
 | `max_decoded_ratio` | 100 | text rarely shrinks to less than a tenth, and what is made to exhaust a reader by thousands |
 | `max_stream_buffered_bytes` | 256 KiB | keeps a fast connection busy between reads, and holds little for each response |
 | `max_memory_bytes` | 256 MiB | the total, whatever the others add up to |
+| `max_websockets_per_key` | 30 | each has a connection for hours, so they need another number than requests, which take turns |
 
 | Time | Default | Why |
 | --- | --- | --- |
@@ -623,6 +625,64 @@ handed to a proxy never has a tunnel's place. A client remembers the routes of 6
 
 **Left out.** SOCKS4, which has no way to say IPv6; SOCKS5's BIND and UDP ASSOCIATE; GSSAPI; SOCKS5
 over TLS; and automatic configuration by a script, which would need an interpreter of one.
+
+## WebSockets
+
+A WebSocket is a request that ends its life as an exchange when the server agrees to switch, and
+goes on as a tunnel: octets both ways until either side ends. So it has everything a request has
+before that, the proxies, the trust, the address rules, the answer to a challenge and the retries,
+and nothing of a response after it, the total time and the retries included. The frames, the
+closing handshake and the clocks are `http`'s session. `websocket.c` moves octets between the two.
+
+**The answer is checked before anything is sent or told** (RFC 6455 section 4.1): the accept value
+made from this attempt's key, and that no subprotocol or extension was chosen that was not
+offered. An answer that is wrong ends it without a word to the server, which is no WebSocket
+server. Any other status is told, with its fields and up to 64 KiB of its content.
+
+**A redirect is not followed.** The RFC leaves it to the client. What is behind one is another
+server that would be sent the application's messages for as long as the connection lasts.
+
+**One at a time** is opened to a place in HTTP/1.1, as section 4.1 has it, so that a page cannot use
+its readers to flood a server with handshakes. The section counts by address, which is not known
+before a name is looked up and a connection made, so a turn is taken twice: by the host and port
+before anything is done, and by the address that was reached before the handshake is sent. Two names
+of one server may so connect at the same time, and only one asks. Through a proxy the address is
+not known, and the name decides. Whoever waits gives its connection back, and waits
+no longer than `pool_wait_ms`. A turn ends with any answer or failure, and while a retry is
+waited for.
+
+**Over HTTP/2** (RFC 8441) it is one more stream, and needs no turn. It goes that way when a
+connection is there whose server said that it takes them. It is not asked of a server that did not
+say so, and no connection is opened to find out, since most servers do not take them and a second
+one would follow. A request that insists on HTTP/2 waits for the server's settings and fails if
+they do not have it.
+
+**Compression** is offered only when asked for, and then with `client_max_window_bits`, so a
+server that keeps small windows can ask for one (RFC 7692 section 7.1.2.2). A message in more than
+`max_fragments` frames ends the WebSocket as one over `max_message_bytes` does: a frame of one octet
+costs as much work as a large one.
+
+**Connections of their own.** One in HTTP/1.1 is never used again, so `max_websockets_per_key` counts
+them apart from those that requests share. `max_connections` counts both. The first may be larger
+than the second: which of the two holds is then the second.
+
+**The end.** The server closes the connection first (section 7.1.1), and is given `close_ms` for its
+Close and as long again for the connection. An HTTP/2 server ends the stream, and one that does not is
+reset after `close_ms`. An end that both sides agreed on stays good however the connection then
+goes. Without a Close it is `cut`, with 1006 as its code.
+
+**Pace.** One message is told at a time, and the next is read when the callback returned, or when
+reading was resumed. While nothing is read, the server is not timed either: its pings and its Close
+would be among what waits. What is sent waits here up to `max_output_bytes`; more is not taken, and
+`on_room` says when to go on, or that nothing can be sent any more. Pausing stops the reading of
+frames and not only the telling of messages, so that an answer given in parts is whole before the
+server's Close is seen.
+
+**Compression is off** unless asked for. It lets whoever chooses part of a message and sees its length
+learn the rest.
+
+**Left out.** Extensions other than permessage-deflate, and messages kept for a connection that is made
+again: what the server had is known only to the application.
 
 ## Where a request may go
 

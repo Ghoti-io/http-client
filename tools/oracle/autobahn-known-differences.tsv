@@ -1,0 +1,6 @@
+# What the Autobahn suite does not call OK (tools/oracle/autobahn.py), and why it is right.
+#
+# <1, 2 or 1,2: over which HTTP> <case> <behavior> <behaviorClose> <why>, separated by tabs.
+1,2	7.1.6	INFORMATIONAL	INFORMATIONAL	A message of 256 KiB, a Close and a Ping. The suite does not judge it. The message is sent back, the Close is answered, and what is after it is ignored (RFC 6455 section 5.5.1).
+1,2	7.13.1	INFORMATIONAL	INFORMATIONAL	Close code 5000, which RFC 6455 section 7.4.2 gives no meaning. The suite does not judge it. It is refused with 1002.
+1,2	7.13.2	INFORMATIONAL	INFORMATIONAL	Close code 65535, the same.

@@ -700,6 +700,87 @@ TEST(H2Memory, EveryAllocationMayFail) {
   EXPECT_GT(refused, 20u);
 }
 
+// ---- Another protocol (RFC 8441) ----------------------------------------------------------
+
+TEST(H2Tunnel, WaitsForTheServersWord) {
+  Wire w([](Wire & x) { x.server_limits.enable_connect_protocol = 1; });
+  Told t;
+  EXPECT_EQ(ghcli_engine_tunnels(w.e), -1);
+  ASSERT_EQ(w.Begin(t, told::Upgrade(true)), GHCLI_OK) << "[check: h2-tunnel-waits]";
+  w.Out();
+  EXPECT_EQ(w.log, "");
+  w.Run();
+  EXPECT_EQ(ghcli_engine_tunnels(w.e), 1);
+  EXPECT_EQ(w.log.find("1:CONNECT http://a.example/"), 0u) << w.log;
+  EXPECT_EQ(w.log.find("end\n"), std::string::npos);
+  EXPECT_EQ(t.stream->sending, 0);
+  w.Head(1, 200, 0);
+  w.Run();
+  EXPECT_EQ(t.log, "head:200 ");
+  EXPECT_EQ(t.stream->tunnel, 1);
+  EXPECT_EQ(w.Send(t, "up", 0), 2u);
+  EXPECT_EQ(w.Data(1, "down", 0), 4u);
+  w.Run();
+  EXPECT_EQ(w.got.at(1), "up");
+  EXPECT_EQ(t.content, "down");
+  // It ends when both sides have, in either order. More than the window takes at once, so
+  // that the server's end comes before this one's is out.
+  const std::string much(65536, '!');
+  EXPECT_EQ(w.Send(t, much, 1), much.size());
+  EXPECT_EQ(w.Data(1, "", 1), 0u);
+  w.Feed(w.Reply());
+  EXPECT_EQ(t.ends, 0);
+  w.Run();
+  EXPECT_EQ(Why(t), "none 2 -");
+  EXPECT_TRUE(w.got.at(1) == "up" + much) << "[check: h2-tunnel-drained]";
+  EXPECT_EQ(w.log.find("reset"), std::string::npos) << w.log;
+  EXPECT_EQ(w.Closing(), GHCLI_ENGINE_OPEN);
+}
+
+TEST(H2Tunnel, IsNotAskedOfAServerThatDoesNotSaySo) {
+  Wire w;
+  Told t, other;
+  ASSERT_EQ(w.Begin(t, told::Upgrade(true)), GHCLI_OK);
+  ASSERT_EQ(w.Begin(other), GHCLI_OK);
+  w.Run();
+  EXPECT_EQ(t.end.result, GHCLI_ERR_UNSUPPORTED) << "[check: h2-tunnel-unsaid]";
+  EXPECT_EQ(Why(t), "protocol 0 -");
+  EXPECT_EQ(w.log.find("CONNECT"), std::string::npos);
+  EXPECT_EQ(other.ends, 0);
+  EXPECT_EQ(ghcli_engine_tunnels(w.e), 0);
+  Told no;
+  EXPECT_EQ(w.Begin(no, told::Upgrade()), GHCLI_ERR_UNSUPPORTED) << "a GET";
+  EXPECT_EQ(w.Begin(no, told::Upgrade(true)), GHCLI_ERR_UNSUPPORTED) << "now that it is known";
+}
+
+TEST(H2Tunnel, AServerThatNeverSaysAnythingIsNotWaitedForForever) {
+  Wire w;
+  Told t;
+  ASSERT_EQ(w.Begin(t, told::Upgrade(true)), GHCLI_OK);
+  w.Out();
+  w.Wait(w.timeouts.response_head_ms);
+  EXPECT_EQ(t.end.cause, GHCLI_CAUSE_TIMEOUT) << "[check: h2-tunnel-timed]";
+  EXPECT_STREQ(t.end.setting, "response_head_ms");
+}
+
+TEST(H2Tunnel, OnceOpenHasNoTimesButTheConnections) {
+  Wire w([](Wire & x) { x.server_limits.enable_connect_protocol = 1; });
+  Told t, no;
+  ASSERT_EQ(w.Begin(t, told::Upgrade(true)), GHCLI_OK);
+  ASSERT_EQ(w.Begin(no, told::Upgrade(true)), GHCLI_OK);
+  w.Run();
+  w.Head(1, 200, 0);
+  w.Head(3, 403, 0);
+  EXPECT_EQ(w.Data(3, "no", 1), 2u);
+  w.Run();
+  EXPECT_EQ(Why(no), "none 2 -");
+  EXPECT_EQ(no.log, "head:403 content:no end ");
+  EXPECT_EQ(ghcli_engine_next_deadline(w.e), GHCLI_NO_DEADLINE);
+  EXPECT_EQ(ghcli_engine_cancel(t.stream, w.now), GHCLI_OK);
+  w.Run();
+  EXPECT_NE(w.log.find("1:reset8"), std::string::npos) << w.log;
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

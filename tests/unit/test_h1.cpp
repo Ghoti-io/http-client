@@ -883,6 +883,86 @@ TEST(H1Memory, EveryAllocationMayFail) {
   EXPECT_GT(refused, 10u);
 }
 
+// ---- Another protocol --------------------------------------------------------------------
+
+namespace {
+const char SWITCHED[] =
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+}
+
+TEST(H1Tunnel, OctetsGoBothWaysAsTheyAre) {
+  Wire w([](Wire & x) {
+    x.limits.max_stream_buffered_bytes = 8;
+    x.limits.max_content_bytes = 1;
+  });
+  Told t;
+  ASSERT_EQ(w.Begin(t, told::Upgrade()), GHCLI_OK);
+  EXPECT_EQ(t.stream->sending, 0) << "[check: h1-tunnel-early]";
+  EXPECT_NE(w.Sent().find("\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"),
+      std::string::npos);
+  const std::string answer = std::string(SWITCHED) + "HTTP/1.1";
+  EXPECT_EQ(w.Feed(answer), answer.size());
+  EXPECT_EQ(t.log, "head:101 content:HTTP/1.1 ") << "[check: h1-tunnel-raw]";
+  EXPECT_EQ(t.stream->tunnel, 1);
+  EXPECT_EQ(w.Feed("x"), 0u);
+  EXPECT_FALSE(ghcli_engine_wants_read(w.e));
+  EXPECT_EQ(ghcli_engine_next_deadline(w.e), GHCLI_NO_DEADLINE) << "[check: h1-tunnel-untimed]";
+  EXPECT_EQ(ghcli_engine_consume(t.stream, w.now, 8), GHCLI_OK);
+  EXPECT_EQ(w.Feed("x"), 1u);
+  EXPECT_EQ(w.Send(t, "one", 0), 3u);
+  EXPECT_EQ(w.Sent(), "one") << "no chunks";
+  EXPECT_FALSE(w.Usable());
+  // The server's side is over, and so is all of it.
+  w.Eof();
+  EXPECT_EQ(t.end.result, GHCLI_OK) << "[check: h1-tunnel-end]";
+  EXPECT_EQ(t.ends, 1);
+  EXPECT_NE(w.Closing(), GHCLI_ENGINE_OPEN);
+}
+
+TEST(H1Tunnel, WhatWasSentStillGoesWhenBothAreDone) {
+  Wire w;
+  Told t;
+  ASSERT_EQ(w.Begin(t, told::Upgrade()), GHCLI_OK);
+  (void)w.Sent();
+  (void)w.Feed(SWITCHED);
+  EXPECT_EQ(w.Send(t, "last", 1), 4u);
+  w.Eof();
+  EXPECT_EQ(t.ends, 0) << "[check: h1-tunnel-drained]";
+  EXPECT_EQ(w.Sent(), "last");
+  EXPECT_EQ(t.ends, 1);
+  EXPECT_EQ(t.end.result, GHCLI_OK);
+}
+
+TEST(H1Tunnel, ACutIsNoEnd) {
+  Wire w;
+  Told t;
+  ASSERT_EQ(w.Begin(t, told::Upgrade()), GHCLI_OK);
+  (void)w.Sent();
+  (void)w.Feed(SWITCHED);
+  w.Eof(0);
+  EXPECT_EQ(t.end.cause, GHCLI_CAUSE_CUT) << "[check: h1-tunnel-cut]";
+}
+
+TEST(H1Tunnel, IsAskedForOnlyAsItCanBe) {
+  Wire w;
+  Told t;
+  GHCLI_EngineRequest q = Post(GHCLI_ENGINE_CONTENT_NONE);
+  q.upgrade = "websocket";
+  EXPECT_EQ(w.Begin(t, q), GHCLI_ERR_UNSUPPORTED);
+  q = told::Upgrade();
+  q.upgrade = "web\r\nsocket";
+  EXPECT_EQ(w.Begin(t, q), GHCLI_ERR_INVALID);
+  q = told::Upgrade();
+  q.content = GHCLI_ENGINE_CONTENT_STREAMED;
+  EXPECT_EQ(w.Begin(t, q), GHCLI_ERR_INVALID);
+  // A server that says no answers like any other, and the connection goes on.
+  ASSERT_EQ(w.Begin(t, told::Upgrade()), GHCLI_OK);
+  (void)w.Sent();
+  (void)w.Feed("HTTP/1.1 403 No\r\nContent-Length: 2\r\n\r\nno");
+  EXPECT_EQ(t.log, "head:403 content:no end ");
+  EXPECT_TRUE(w.Usable());
+}
+
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

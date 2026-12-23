@@ -139,6 +139,8 @@ PLAIN = ["nginx", "apache2", "go", "go/other", "caddy", "httpbin", "http-server"
 # HTTP/2: the environment's name for the port. All but the last over TLS.
 H2 = {"nginx/h2": "NGINX_H2_PORT", "apache2/h2": "APACHE_H2_PORT", "go/h2": "GO_H2_PORT",
       "nghttpd/h2": "NGHTTPD_PORT", "nghttpd/plain": "NGHTTPD_PLAIN_PORT"}
+# In front of http-server, over TLS.
+FRONTS = {"haproxy": "HAPROXY_PORT", "nghttpx": "NGHTTPX_PORT"}
 # The proxies: the environment's name for the port, and how each is spoken with.
 PROXIES = {"squid": ("SQUID_PORT", "http"), "squid/basic": ("SQUID_BASIC_PORT", "http"),
            "squid/digest": ("SQUID_DIGEST_PORT", "http"), "squid/tls": ("SQUID_TLS_PORT", "https"),
@@ -321,6 +323,54 @@ def proxy_cases(big):
         dict(no, failed="2", socks="2"))
     add("dante squid", "the second refuses", ["GET", "https" + here % 9],
         dict(no, failed="2", said="403"))
+    return out
+
+
+def ws_cases():
+    """WebSockets, with http-server alone, behind two servers and through proxies."""
+    ok = {"cause": "none", "code": "1000", "opened": "1", "refusal": ""}
+    hello = dict(ok, messages="1", **content(b"hello"))
+    size = 900000
+    large = dict(ok, **content(text(size)))
+    say = ["--bytes", "hello", "SAY", "@/ws/echo"]
+    out = []
+
+    def add(peer, name, args, wanted):
+        ca = [] if peer == "http-server" else ["--ca", "/certs/root.der"]
+        out.append((peer, "WebSocket, " + name, ca + args, wanted))
+    for peer in ("http-server", *FRONTS):
+        for how, version in ("--http1", "1"), ("--http2", "2"):
+            def one(name, args, wanted):
+                add(peer, "HTTP/%s: %s" % (version, name), [how] + args,
+                    dict({"version": version}, **wanted))
+            one("a message comes back", say, dict(hello, compressed="0"))
+            one("compressed", ["--compress"] + say, dict(hello, compressed="1"))
+            one("a large message", ["--size", str(size), "SAY", "@/ws/echo"], large)
+            one("a large message, compressed",
+                ["--compress", "--size", str(size), "SAY", "@/ws/echo"], large)
+            one("20 at once", ["--at-once", "20"] + say, dict(hello, same="20", opened="20"))
+            one("20 one after another", ["--times", "20"] + say,
+                dict(hello, same="20", opened="20"))
+            one("the server's own code", ["ECHO", "@/ws/close/4001"], dict(ok, code="4001"))
+            one("the server speaks", ["ECHO", "@/ws/push?n=100&ms=1"],
+                dict(ok, messages="100"))
+            one("octet by octet", ["ECHO", "@/ws/slow?n=50&ms=1"],
+                dict(ok, messages="1", bytes="50"))
+            one("there is none", ["--bytes", "x", "SAY", "@/"],
+                {"cause": "refused", "opened": "0", "code": "0", "version": "0"})
+    # Its server speaks no extended CONNECT.
+    add("nginx/h2", "HTTP/2 without them", ["--http2"] + say,
+        {"cause": "protocol", "status": "0", "opened": "0"})
+    add("nginx/h2", "a server that has none", say, {"cause": "refused", "opened": "0"})
+    for p, (_, kind) in PROXIES.items():
+        who = ["--proxy-user", "a", "b"] if p in (
+            "squid/basic", "squid/digest", "tinyproxy", "microsocks") else []
+        for how, version in ("--http1", "1"), ("--http2", "2"):
+            for scheme, where in ("http", "http-server"), ("https", "haproxy"):
+                add(p, "HTTP/%s, %s:" % (version, scheme),
+                    ["--proxy", kind, "127.0.0.1", p + "%", *who, how, "--bytes", "hello", "SAY",
+                     "%s://127.0.0.1:%s%%/ws/echo" % (scheme, where)],
+                    dict(hello, version=version, proxies="1"))
     return out
 
 
@@ -548,7 +598,7 @@ def fill(word, ports):
 
 
 def ask(box, peer, args, port, ports):
-    scheme = "https" if peer in TLS or peer in H2 and peer != "nghttpd/plain" else "http"
+    scheme = "https" if peer in TLS or peer in FRONTS or peer in H2 and peer != "nghttpd/plain" else "http"
     args = [a.replace("@", "%s://127.0.0.1:%d" % (scheme, port), 1) if a.startswith("@") else a
             for a in args]
     if peer in PROXIES:
@@ -569,7 +619,7 @@ def main():
                        *args).decode().strip()
             started.append(name)
             return name
-        names = PLAIN + list(H2) + TLS + list(PROXIES)
+        names = PLAIN + list(H2) + list(FRONTS) + TLS + list(PROXIES)
         ports = dict(zip(names, free_ports(len(names))))
         servers = [start("-e", "NGINX_PORT=%d" % ports["nginx"],
                          "-e", "APACHE_PORT=%d" % ports["apache2"],
@@ -579,6 +629,9 @@ def main():
                          "-e", "HTTPBIN_PORT=%d" % ports["httpbin"],
                          *[x for name, env in H2.items()
                            for x in ("-e", "%s=%d" % (env, ports[name]))],
+                         *[x for name, env in FRONTS.items()
+                           for x in ("-e", "%s=%d" % (env, ports[name]))],
+                         "-e", "BEHIND_PORT=%d" % ports["http-server"],
                          *[x for name, (env, _) in PROXIES.items()
                            for x in ("-e", "%s=%d" % (env, ports[name]))],
                          "-e", "TLS_SERVERS=" + " ".join(
@@ -592,7 +645,7 @@ def main():
         for name, port in ports.items():
             wait_for(port, name)
         table = cases(big) + h2_cases(big) + tls_cases() + content_cases(big)
-        table += proxy_cases(big)
+        table += proxy_cases(big) + ws_cases()
         table.append(("go/other", "it is there", ["GET", "@/hints"], {"status": "200"}))
         done, failed = follow(box, servers[0], ports["go"], ports["go/other"])
         for peer, name, args, wanted in table:
@@ -602,8 +655,8 @@ def main():
                      for k, v in wanted.items() if not (
                          int(got.get(k, -1)) in v if isinstance(v, range)
                          else got.get(k) == v)]
-            if peer in PROXIES:
-                pass  # The case says what came, and nobody answers where a proxy refuses.
+            if peer in PROXIES or wanted.get("status") == "0":
+                pass  # Nobody answered, as where a proxy refuses; or the case says what came.
             elif not got["server"].startswith(SAYS.get("" if peer in TLS else peer.split("/")[0], "")):
                 wrong.append("server is %r" % got["server"])
             failed += bool(wrong)

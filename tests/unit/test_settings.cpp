@@ -48,6 +48,8 @@ const Row<GHCLI_Limits> kLimits[] = {
         100u, 1, UINT64_MAX, true},
     {"max_memory_bytes", &GHCLI_Limits::max_memory_bytes,
         268435456u, 1, UINT64_MAX - 1, false},
+    {"max_websockets_per_key", &GHCLI_Limits::max_websockets_per_key,
+        30u, 1, kInt, false},
 };
 
 const Row<GHCLI_Timeouts> kTimes[] = {

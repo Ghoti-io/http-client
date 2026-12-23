@@ -54,7 +54,9 @@
   X(8, max_decoded_ratio, GHCLI_DEFAULT_MAX_DECODED_RATIO, \
       1, UINT64_MAX, 1) \
   X(9, max_memory_bytes, GHCLI_DEFAULT_MAX_MEMORY_BYTES, \
-      1, UINT64_MAX - 1, 0)
+      1, UINT64_MAX - 1, 0) \
+  X(10, max_websockets_per_key, GHCLI_DEFAULT_MAX_WEBSOCKETS_PER_KEY, \
+      1, INT32_MAX, 0)
 
 #define TIMEOUTS_FIELDS(X) \
   X(0, pool_wait_ms, GHCLI_DEFAULT_POOL_WAIT_MS, \

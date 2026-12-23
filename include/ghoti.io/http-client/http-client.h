@@ -43,5 +43,6 @@
 #include <ghoti.io/http-client/retry.h>
 #include <ghoti.io/http-client/tls.h>
 #include <ghoti.io/http-client/url.h>
+#include <ghoti.io/http-client/websocket.h>
 
 #endif // GHOTI_IO_GHCLI_HTTP_CLIENT_H

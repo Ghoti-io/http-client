@@ -394,7 +394,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-harden check-specs
-.PHONY: libver-gen interop-ask interop-build check-interop
+.PHONY: libver-gen interop-ask interop-build check-interop check-autobahn check-autobahn-full
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
 .PHONY: fuzz fuzz-clean fuzz-url fuzz-run-url
@@ -508,6 +508,16 @@ check-interop: $(INTEROP_ASK) ## Run the client against real servers (INTEROP_EC
 	python3 -B tools/oracle/interop.py --ask $(abspath $(INTEROP_ASK)) \
 		--echo $(abspath $(INTEROP_ECHO)) \
 		$(foreach d,$(abspath $(CURDIR) $(PREFIX) $(dir $(INTEROP_ECHO))),--mount $(d))
+
+# The same program against the Autobahn test suite (tools/oracle/autobahn.py), which needs its own
+# image too (tools/oracle/containers/AUTOBAHN).
+check-autobahn: $(INTEROP_ASK) ## Run the client's WebSockets against the Autobahn suite, but for its longest cases
+	python3 -B tools/oracle/autobahn.py --quick --ask $(abspath $(INTEROP_ASK)) \
+		$(foreach d,$(abspath $(CURDIR) $(PREFIX)),--mount $(d))
+
+check-autobahn-full: $(INTEROP_ASK) ## The same with every one of its 517 cases
+	python3 -B tools/oracle/autobahn.py --ask $(abspath $(INTEROP_ASK)) \
+		$(foreach d,$(abspath $(CURDIR) $(PREFIX)),--mount $(d))
 
 check-specs: ## Check the cited texts (.specs, or a copy) against tools/specs/SHA256SUMS
 	@from="$${GHCLI_SPECS_FROM:-.specs}"; \

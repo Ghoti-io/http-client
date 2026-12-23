@@ -837,13 +837,13 @@ plant fuzz-h2-content-astray src/engine/h2.c fuzz-replay \
 plant fuzz-h2-cut-is-whole src/engine/h2.c fuzz-replay \
   'a whole response is whole' \
     '  if (ev->end_stream) {
-    complete(e, x);
+    all_came(e, x);
   }
 }
 
 // The server ended' \
     '  if (ev->end_stream || ev->data_len == 20) {
-    complete(e, x);
+    all_came(e, x);
   }
 }
 
@@ -1479,8 +1479,8 @@ plant client-protocol-unread src/client/request.c testClient_h2 \
 
 plant key-without-the-protocol src/client/lane.c testClient_h2 \
   'ClientVersion.WithoutTlsIsHttp2OnlyWhenToldSo @ key-protocol' \
-    '      0, 0, (uint32_t)route->protocol, route->forward ? 1u : 0u};' \
-    '      0, 0, 0, route->forward ? 1u : 0u};'
+    '.protocol = (uint32_t)route->protocol,' \
+    '.protocol = 0,'
 
 plant old-version-unheard src/client/request.c testClient_h2 \
   'ClientVersion.AServerThatWantsTheOldOneIsRemembered @ old-version-asked-for' \
@@ -1629,8 +1629,8 @@ plant client-allow-not-asked src/client/request.c testClient \
 # No timer is set for the time of the whole request.
 plant client-request-untimed src/client/request.c testClient \
   'ClientLimits.EachTimeLimitIsNamed @ request-ms' \
-    '  const uint64_t at = r->total_at < r->retry_at ?' \
-    '  const uint64_t at = r->total_at < r->retry_at && r->total_at == 0 ?'
+    '  uint64_t at = r->total_at < r->retry_at ?' \
+    '  uint64_t at = r->total_at < r->retry_at && r->total_at == 0 ?'
 
 # One connection more than the limit.
 plant client-connections-uncapped src/client/client.c testClient \
@@ -1920,8 +1920,8 @@ plant client-tls-deadline-unnamed src/client/link.c testClient_tls \
 # The time of the whole request does not run during a handshake.
 plant client-tls-handshake-untimed src/client/request.c testClient_tls \
   'ClientTls.TheHandshakeIsTimedAndCanBeCanceled @ tls-request-timed' \
-    '  const uint64_t at = r->total_at < r->retry_at ?' \
-    '  const uint64_t at = r->link != NULL && r->total_at < r->retry_at ?'
+    '  uint64_t at = r->total_at < r->retry_at ?' \
+    '  uint64_t at = r->link != NULL && r->total_at < r->retry_at ?'
 
 # The versions set are not used.
 plant client-tls-versions-ignored src/client/tls.c testClient_tls \
@@ -2615,8 +2615,8 @@ plant connect-learns src/proxy/connect.c testConnect \
 
 plant proxy-forward-key src/client/lane.c testClient_proxy \
   'ClientForward.AsAServerItHasOtherConnections @ proxy-forward-key' \
-    'route->forward ? 1u : 0u};' \
-    '0u};'
+    '.forward = route->forward ? 1u : 0u' \
+    '.forward = 0'
 
 plant proxy-407-told src/client/request.c testClient_proxy \
   'ClientForward.A407ThatCannotBeAnsweredIsNoResponse @ proxy-407' \
@@ -2910,6 +2910,343 @@ plant redirect-retries-add-up src/client/request.c testClient_redirect \
     ''
 
 # ---- Run what was queued above ---------------------------------------------------
+
+# ---- WebSockets ----
+
+plant ws-url-fragment src/url/url.c testWebsocket \
+  'WsUrl.IsReadInEitherSpelling @ ws-url' \
+    'parts.scheme.s == NULL ||
+      (ws && parts.fragment.s != NULL))' \
+    'parts.scheme.s == NULL)'
+
+plant ws-field-not-refused src/client/websocket.c testWebsocket \
+  'WsOptions.ThatCannotWorkAreRefusedAtOnce @ ws-options' \
+    '"sec-websocket-")' \
+    '"sec-websocket-x")'
+
+plant ws-frame-limit-misnamed src/client/websocket.c testWebsocket \
+  'WebSocket.FramesHaveLimitsOfTheirOwn @ ws-limit-named' \
+    'detail == GHTTP_WS_SIZE_FRAME ' \
+    'detail == GHTTP_WS_SIZE_NONE '
+
+plant ws-fragments-not-set src/client/websocket.c testWebsocket \
+  'WebSocket.FramesHaveLimitsOfTheirOwn @ ws-fragments' \
+    'max_fragments = o->max_fragments;' \
+    'max_fragments = 1000;'
+
+plant ws-window-not-offered src/client/websocket.c testWebsocket \
+  'WebSocket.CompressionIsOfferedOnlyWhenAsked @ ws-window' \
+    'offer_client_max_window_bits = 1;' \
+    'offer_client_max_window_bits = 0;'
+
+plant ws-pending-ends-the-feed src/client/websocket.c testWebsocket \
+  'WebSocket.WhoeverWaitsForRoomIsToldThatThereWillBeNone @ ws-room-never' \
+    'break; // What it had in hand is done.' \
+    'return;'
+
+plant ws-upgrade-not-asked src/engine/message.c testWebsocket \
+  'WebSocket.OpensTalksAndCloses @ ws-upgrade' \
+    'ghttp_headers_add(fields, "Upgrade", q->upgrade)' \
+    'ghttp_headers_add(fields, "Upgrade", "h2c")'
+
+plant ws-as-a-server src/client/websocket.c testWebsocket \
+  'WebSocket.OpensTalksAndCloses @ ws-masked' \
+    'c->role = GHTTP_WS_CLIENT;' \
+    'c->role = GHTTP_WS_SERVER;'
+
+plant ws-closes-first src/client/websocket.c testWebsocket \
+  'WebSocket.WaitsForTheServerToCloseTheConnection @ ws-waits-for-the-close' \
+    'owns_transport = !ws->http2;' \
+    'owns_transport = 0;'
+
+plant ws-answer-taken-as-it-is src/client/websocket.c testWebsocket \
+  'WebSocket.TheAnswerIsChecked @ ws-answer-checked' \
+    'if (r == GHTTP_OK && !result.accepted) {' \
+    'if (r == GHTTP_OK && !result.accepted && head->status != 101) {'
+
+plant ws-refusal-unbounded src/client/websocket.c testWebsocket \
+  'WebSocket.ARefusalIsTold @ ws-refusal-bounded' \
+    '#define ANSWER_MAX ((size_t)64 << 10)' \
+    '#define ANSWER_MAX ((size_t)64 << 20)'
+
+plant ws-redirect-followed src/client/websocket.c testWebsocket \
+  'WebSocket.ARefusalIsTold @ ws-redirect-not-followed' \
+    'RedirectPolicy none = {0};' \
+    'RedirectPolicy none = {.count = 5};'
+
+plant ws-send-before-the-answer src/engine/h1.c testWebsocket \
+  'WebSocket.NothingIsSentBeforeTheAnswer @ ws-before-the-answer' \
+    '    r = ghttp_write_request_head(h->back, out);' \
+    '    r = ghttp_write_request_head(h->back, out);
+    if (r == GHTTP_OK && q->upgrade != NULL) {
+      r = ghttp_buffer_append(h->back, "\x88\x80\x01\x02\x03\x04", 6);
+    }'
+
+plant ws-early-data-dropped src/engine/h1.c testWebsocket \
+  'WebSocket.WhatComesWithTheAnswerIsRead @ ws-early-data' \
+    '      take_head(e, h);' \
+    '      take_head(e, h);
+      if (h->tunnel) {
+        off = len;
+      }'
+
+plant ws-key-kept src/client/websocket.c testWebsocket \
+  'WebSocket.AChallengeIsAnswered @ ws-new-key' \
+    '  forget_ask(ws);
+  ws->http2 = http2;' \
+    '  if (ws->ask != NULL) {
+    *out_fields = ws->fields;
+    *out_count = 2;
+    return GHCLI_OK;
+  }
+  ws->http2 = http2;'
+
+plant ws-room-inside src/client/websocket.c testWebsocket \
+  'WebSocket.MuchGoesOutAsThereIsRoom @ ws-room-outside' \
+    '  if (r == GHTTP_OK && left > 0) {
+    ws->room_owed = 1;' \
+    '  if (r == GHTTP_OK && left > 0) {
+    ws->room_owed = 1;
+    if (left < len && ws->handler.on_room != NULL) {
+      ws->handler.on_room(ws->user, ws);
+    }'
+
+plant ws-room-not-told src/client/websocket.c testWebsocket \
+  'WebSocket.MuchGoesOutAsThereIsRoom @ ws-room-told' \
+    '  if (r == GHTTP_OK && left > 0) {
+    ws->room_owed = 1;' \
+    '  if (r == GHTTP_OK && left > 0) {
+    ws->room_owed = 0;'
+
+plant ws-output-unbounded src/client/websocket.c testWebsocket \
+  'WebSocket.MuchGoesOutAsThereIsRoom @ ws-output-bounded' \
+    'c->output_max_bytes = o->max_output_bytes;' \
+    'c->output_max_bytes = (size_t)1 << 22;'
+
+plant ws-pause-is-nothing src/client/websocket.c testWebsocket \
+  'WebSocket.PausingHoldsMessagesAndTheEnd @ ws-paused' \
+    'void ghcli_ws_pause(GHCLI_WebSocket * ws) {
+  if (ws != NULL) {' \
+    'void ghcli_ws_pause(GHCLI_WebSocket * ws) {
+  if (ws != NULL && ws->ended) {'
+
+plant ws-pause-ignored src/client/websocket.c testWebsocket \
+  'WebSocket.ClosingWhilePausedTheEndStillWaits @ ws-paused-end' \
+    'if (ws->paused || !is_heard(ws) ||' \
+    'if (!is_heard(ws) ||'
+
+plant ws-end-before-the-rest src/client/websocket.c testWebsocket \
+  'WebSocket.PausingHoldsMessagesAndTheEnd @ ws-end-in-order' \
+    '  ws->paused = 0;
+' \
+    '  ws->paused = 0;
+  ghcli_request_fail(ws->request, GHCLI_ERR_IO, GHCLI_CAUSE_CUT, NULL);
+'
+
+plant ws-paused-reads-frames src/client/websocket.c testWebsocket \
+  'WebSocket.AnAnswerInPartsIsWholeBeforeTheServersCloseIsRead @ ws-paused-answer-first' \
+    '    // Close would end a message in the middle.
+    ghttp_ws_session_hold(ws->session);' \
+    '    // Close would end a message in the middle.'
+
+plant ws-room-never-told src/client/websocket.c testWebsocket \
+  'WebSocket.WhoeverWaitsForRoomIsToldThatThereWillBeNone @ ws-room-never' \
+    '(ws->in_over || ghttp_ws_session_room(ws->session))) {' \
+    '!ws->in_over && ghttp_ws_session_room(ws->session)) {'
+
+plant ws-pause-reads-on src/client/websocket.c testWebsocket \
+  'WebSocket.PausingMakesTheServerWait @ ws-pause-stops-reading' \
+    '  if (len > 0) {
+    // Bounded by' \
+    '  if (len > 0) {
+    (void)ghcli_request_consume(request, len);
+    // Bounded by'
+
+plant ws-no-ping src/client/websocket.c testWebsocket \
+  'WebSocket.ASilentServerIsPingedAndThenGivenUp @ ws-pings' \
+    'c->ping_ms = o->ping_ms;' \
+    'c->ping_ms = 0;'
+
+plant ws-idle-unnamed src/client/websocket.c testWebsocket \
+  'WebSocket.ASilentServerIsPingedAndThenGivenUp @ ws-idle' \
+    '"idle_ms"' \
+    '"ping_ms"'
+
+plant ws-total-kept src/client/request.c testWebsocket \
+  'WebSocket.OpenLongerThanARequestMayTakeIsNoFault @ ws-no-total' \
+    '      r->tunnel->open = 1;
+      r->total_at = GHCLI_NO_DEADLINE;' \
+    '      r->tunnel->open = 1;'
+
+plant ws-released-is-told src/client/websocket.c testWebsocket \
+  'WebSocket.ReleasingInsideAnyCallbackIsTheLast @ ws-released' \
+    'if (ws->paused || !is_heard(ws) ||' \
+    'if (ws->paused ||' \
+    'while (ws->again && is_heard(ws));' \
+    'while (ws->again);' \
+    'ws->room_owed && !ws->sending && is_heard(ws) &&' \
+    'ws->room_owed && !ws->sending &&'
+
+plant ws-all-at-once src/client/turn.c testWebsocket \
+  'WebSocketTurn.OneIsOpenedToAPlaceAtATime @ ws-one-at-a-time' \
+    'has = first(c->turns, t->place) == t;' \
+    'has = 1;'
+
+plant ws-address-not-taken src/client/request.c testWebsocket \
+  'WebSocketTurn.OneIsOpenedToAPlaceAtATime @ ws-one-at-a-time' \
+    '  if (place[0] == '\''\0'\'' || strcmp(place, r->tunnel->by_name.place) == 0) {
+    return 1;' \
+    '  if (place[0] != '\''\1'\'') {
+    return 1;'
+
+plant ws-turn-kept src/client/request.c testWebsocket \
+  'WebSocketTurn.ARefusalAndACancelGiveItUp @ ws-turn-given-back' \
+    '  const GHCLI_Phase phase = phase_now(r);
+  give_turns(r);' \
+    '  const GHCLI_Phase phase = phase_now(r);'
+
+plant ws-turn-not-waked src/client/turn.c testWebsocket \
+  'WebSocketTurn.ARefusalAndACancelGiveItUp @ ws-turn-wakes' \
+    '    if (next != NULL) {' \
+    '    if (next != NULL && next == t) {'
+
+plant ws-turns-unbounded src/client/turn.c testWebsocket \
+  'WebSocketTurn.IsWaitedForOnlySoLong @ ws-turns-bounded' \
+    'if (count < c->limits.max_waiting) {' \
+    'if (count < 100 * c->limits.max_waiting) {'
+
+plant ws-turn-for-good src/client/request.c testWebsocket \
+  'WebSocketTurn.IsWaitedForOnlySoLong @ ws-turn-time' \
+    '  if (now >= t->turn_until) {' \
+    '  if (now >= t->turn_until + 1000000) {'
+
+plant ws-cap-of-requests src/client/lane.c testWebsocket \
+  'WebSocketTurn.SoManyToAPlaceAndRequestsBesides @ ws-own-cap' \
+    'max_places = (size_t)client->limits.max_websockets_per_key;' \
+    'max_places = 0;'
+
+plant ws-among-requests src/client/lane.c testWebsocket \
+  'WebSocketTurn.SoManyToAPlaceAndRequestsBesides @ ws-apart-from-requests' \
+    '.tunnel = route->tunnel ? 1u : 0u' \
+    '.tunnel = 0'
+
+plant ws-forwarded src/client/request.c testWebsocket \
+  'WebSocketProxy.GoesThroughATunnelEvenInTheClear @ ws-tunnels' \
+    'result == GHCLI_OK && r->tunnel == NULL &&' \
+    'result == GHCLI_OK &&'
+
+plant ws-h2-not-looked-for src/client/request.c testWebsocket \
+  'WebSocketH2.IsAStreamOfAConnectionThatIsThere @ ws-h2-there' \
+    '&& !t->http1 && *use == GNIO_POOL_ANY' \
+    '&& t->http1 && *use == GNIO_POOL_ANY'
+
+plant ws-h2-side-not-ended src/client/websocket.c testWebsocket \
+  'WebSocketH2.IsAStreamOfAConnectionThatIsThere @ ws-h2-ends-its-side' \
+    'ghcli_request_send(ws->request, NULL, 0, 1, &taken)' \
+    'ghcli_request_send(ws->request, NULL, 0, 0, &taken)'
+
+plant ws-h2-opened src/client/request.c testWebsocket \
+  'WebSocketH2.NoneIsOpenedForItUnlessAskedFor @ ws-h2-not-opened' \
+    '    *use = GNIO_POOL_OPEN;' \
+    '    *use = GNIO_POOL_ANY;'
+
+plant ws-h2-setting-ignored src/client/request.c testWebsocket \
+  'WebSocketH2.AServerThatDoesNotSayItTakesThemIsNotAsked @ ws-h2-setting' \
+    'ghcli_engine_tunnels(l->engine) == 1' \
+    'ghcli_engine_tunnels(l->engine) <= 1'
+
+plant ws-unsupported-untold src/engine/h2.c testWebsocket \
+  'WebSocketH2.AServerThatDoesNotSayItTakesThemIsNotAsked @ ws-unsupported-told' \
+    'q->upgrade != NULL && h2_tunnels(e) == 0) {' \
+    'q->upgrade != NULL && h2_tunnels(e) == 2) {'
+
+plant ws-h2-waits-for-good src/client/websocket.c testWebsocket \
+  'WebSocketH2.AServerThatDoesNotEndItsSideIsNotWaitedForForever @ ws-h2-end-time' \
+    'ws->out_ended && !ws->in_over ? ws->cut_at : UINT64_MAX' \
+    'UINT64_MAX'
+
+plant ws-session-leaked src/client/websocket.c testWebsocket \
+  'WebSocketMemory.EveryAllocationMayFail @ ws-leak' \
+    '  ghttp_ws_session_destroy(ws->session);
+  for' \
+    '  for'
+
+plant h1-tunnel-before-the-answer src/engine/h1.c testH1 \
+  'H1Tunnel.OctetsGoBothWaysAsTheyAre @ h1-tunnel-early' \
+    '  h->upgrade = q->upgrade != NULL;' \
+    '  h->upgrade = q->upgrade != NULL;
+  if (h->upgrade) {
+    ghcli_engine_open_tunnel(s);
+  }'
+
+plant h1-tunnel-parsed src/engine/h1.c testH1 \
+  'H1Tunnel.OctetsGoBothWaysAsTheyAre @ h1-tunnel-raw' \
+    '      h->head_done = h->tunnel = 1;' \
+    '      h->head_done = 1;'
+
+plant h1-tunnel-timed src/engine/h1.c testH1 \
+  'H1Tunnel.OctetsGoBothWaysAsTheyAre @ h1-tunnel-untimed' \
+    '  if (h->tunnel) {
+    return GHCLI_NO_DEADLINE;' \
+    '  if (h->tunnel) {
+    return e->now_ms + 1;'
+
+plant h1-tunnel-end-is-a-cut src/engine/h1.c testH1 \
+  'H1Tunnel.OctetsGoBothWaysAsTheyAre @ h1-tunnel-end' \
+    '  if (h->tunnel && clean) {' \
+    '  if (h->tunnel && !clean) {'
+
+plant h1-tunnel-not-drained src/engine/h1.c testH1 \
+  'H1Tunnel.WhatWasSentStillGoesWhenBothAreDone @ h1-tunnel-drained' \
+    '    h->cut_short = 1;
+    if (h->send != SEND_DONE) {' \
+    '    h->cut_short = 1;
+    if (h->send <= SEND_DONE) {'
+
+plant h1-tunnel-cut-is-whole src/engine/h1.c testH1 \
+  'H1Tunnel.ACutIsNoEnd @ h1-tunnel-cut' \
+    '  if (h->tunnel && clean) {' \
+    '  if (h->tunnel) {'
+
+plant h2-tunnel-unannounced-asked src/engine/h2.c testH2 \
+  'H2Tunnel.IsNotAskedOfAServerThatDoesNotSaySo @ h2-tunnel-unsaid' \
+    'h->settled && h2_tunnels(e) == 0) {' \
+    'h->settled && h2_tunnels(e) == 2) {'
+
+plant h2-tunnel-end-lost src/engine/h2.c testH2 \
+  'H2Tunnel.WaitsForTheServersWord @ h2-tunnel-drained' \
+    '  if (x->tunnel && x->end_wanted && !x->over) {' \
+    '  if (x->tunnel && x->end_wanted && x->over) {'
+
+plant h2-tunnel-untimed src/engine/h2.c testH2 \
+  'H2Tunnel.AServerThatNeverSaysAnythingIsNotWaitedForForever @ h2-tunnel-timed' \
+    '    if (x->upgrade && !of(e)->settled) {' \
+    '    if (x->upgrade && of(e)->settled) {'
+
+plant fiber-ws-overwritten src/client/fiber.c testClient_fiber \
+  'ClientFiberWs.TheServersEndComesAfterWhatItSaid @ fiber-ws-order' \
+    '  f->held = 1;
+  ghcli_ws_pause(ws);' \
+    '  f->held = 1;'
+
+plant fiber-ws-end-first src/client/fiber.c testClient_fiber \
+  'ClientFiberWs.TheServersEndComesAfterWhatItSaid @ fiber-ws-reads-all' \
+    '  if (!f->held) {
+    return f->end->result;' \
+    '  if (!f->held || f->message.len == 4) {
+    f->held = 0;
+    return GHCLI_OK;'
+
+plant h2-tunnel-asked-at-once src/engine/h2.c testH2 \
+  'H2Tunnel.WaitsForTheServersWord @ h2-tunnel-waits' \
+    '(x->upgrade ? ghttp_h2_conn_can_send_extended_connect(h->conn)' \
+    '(x->upgrade ? 1'
+
+plant ws-half-sent-goes-on src/client/websocket.c testWebsocket \
+  'WebSocketMemory.EveryAllocationMayFail @ ws-send-ends' \
+    '  *out_taken = len - left;
+  end_if_broken(ws, r);' \
+    '  *out_taken = len - left;'
 
 run_queued
 

@@ -62,6 +62,11 @@ typedef struct Exchange {
   int sent;       // And they have been written.
   int stopped;    // The rest of the content is not sent.
 
+  int upgrade;    // Another protocol was asked for,
+  int tunnel;     // and the server has switched to it,
+  int half;       // and has ended its side of that.
+  uint64_t asked_ms;
+
   uint64_t interims;
   int answered; // Some of a response arrived.
   int head_done;
@@ -81,6 +86,7 @@ typedef struct H2 {
   GHCLI_EngineClosing dead;
   GHTTP_Result broken; // What went wrong where nothing could be told.
   int going_away; // The server takes no more.
+  int settled;    // Its settings have come.
   int checking;   // A PING was sent to see whether the server is there.
   uint64_t given; // Octets of the output that were written.
   uint64_t wrote_ms; // Output was written, or began to wait.
@@ -209,7 +215,7 @@ static void content_over(H2 * h, Exchange * x) {
 static GHTTP_Result send_ask(GHCLI_Engine * e, Exchange * x) {
   H2 * h = of(e);
   const size_t before = ghttp_h2_conn_output_size(h->conn);
-  const int all = !x->stream->sending && !x->held && x->trailers == NULL &&
+  const int all = !x->upgrade && !x->stream->sending && !x->held && x->trailers == NULL &&
       !x->end_wanted && waiting(x) == 0;
   uint32_t id = 0;
   const GHTTP_Result r = ghttp_h2_conn_send_request(
@@ -226,13 +232,17 @@ static GHTTP_Result send_ask(GHCLI_Engine * e, Exchange * x) {
   x->held_ms = x->moved_ms = x->read_ms = e->now_ms;
   if (all) {
     content_over(h, x);
+  } else if (x->upgrade) {
+    x->over_at = h->given + ghttp_h2_conn_output_size(h->conn); // of the head
   }
   return GHTTP_OK;
 }
 
 static int is_ready(const H2 * h, const Exchange * x) {
   if (x->ask != NULL) {
-    return !h->checking && ghttp_h2_conn_can_open_stream(h->conn);
+    return !h->checking &&
+        (x->upgrade ? ghttp_h2_conn_can_send_extended_connect(h->conn)
+                    : ghttp_h2_conn_can_open_stream(h->conn));
   }
   if (x->over || x->stopped || x->held) {
     return 0;
@@ -317,6 +327,15 @@ static int wants_content(const Exchange * x) {
       waiting(x) <= GHCLI_H2_CONTENT_MAX / 2;
 }
 
+static int h2_tunnels(const GHCLI_Engine * e) {
+  const H2 * h = of(e);
+  GHTTP_H2Settings peer;
+  ghttp_h2_conn_peer_settings(h->conn, &peer);
+  return !h->settled ? -1 : peer.enable_connect_protocol == 1;
+}
+
+static void complete(GHCLI_Engine * e, Exchange * x);
+
 // Send what can be sent, tell what came of it, and close when nothing is left. Each
 // report may change everything, so each look begins at the front.
 static void after(GHCLI_Engine * e) {
@@ -329,7 +348,16 @@ static void after(GHCLI_Engine * e) {
       return;
     }
     for (Exchange * x = h->first; x != NULL && !again; x = x->next) {
-      if (x->refused != GHTTP_OK) {
+      if (x->ask != NULL && x->upgrade && h->settled && h2_tunnels(e) == 0) {
+        const GHCLI_EngineEnd how = {.result = GHCLI_ERR_UNSUPPORTED,
+            .cause = GHCLI_CAUSE_PROTOCOL,
+            .processed = GHCLI_PROCESSED_NO};
+        end(e, x, &how);
+        again = 1;
+      } else if (x->half && x->over) {
+        complete(e, x);
+        again = 1;
+      } else if (x->refused != GHTTP_OK) {
         // The codec's one limit of a request itself is what the server said it takes.
         const int large = x->refused == GHTTP_ERR_LIMIT;
         const GHCLI_EngineEnd how = {.result = ghcli_engine_result(x->refused),
@@ -359,8 +387,11 @@ static void after(GHCLI_Engine * e) {
 static GHCLI_Result h2_begin(GHCLI_Engine * e, GHCLI_EngineStream * s,
     const GHCLI_EngineRequest * q) {
   H2 * h = of(e);
-  if (ghcli_engine_method_is(q, "CONNECT")) {
-    return GHCLI_ERR_UNSUPPORTED; // A tunnel is not an exchange.
+  if (ghcli_engine_method_is(q, "CONNECT") != (q->upgrade != NULL)) {
+    return GHCLI_ERR_UNSUPPORTED; // A proxy's tunnel is not made here.
+  }
+  if (q->upgrade != NULL && h2_tunnels(e) == 0) {
+    return GHCLI_ERR_UNSUPPORTED; // after() says it of those that waited to know.
   }
   Exchange * x = gcu_allocator_calloc(e->allocator, 1, sizeof *x);
   if (x == NULL) {
@@ -369,6 +400,8 @@ static GHCLI_Result h2_begin(GHCLI_Engine * e, GHCLI_EngineStream * s,
   x->stream = s;
   x->https = strcmp(q->scheme, "https") == 0;
   x->held = q->expect_continue;
+  x->upgrade = q->upgrade != NULL;
+  x->asked_ms = e->now_ms;
   GHTTP_Result r = ghttp_request_create(e->allocator, &x->ask);
   if (r == GHTTP_OK) {
     r = ghcli_engine_fill(e->allocator, x->ask, q, 0, q->expect_continue);
@@ -487,6 +520,15 @@ static void complete(GHCLI_Engine * e, Exchange * x) {
   end(e, x, &how);
 }
 
+// The server's side is over. Of a tunnel, what this side has sent and ended still goes.
+static void all_came(GHCLI_Engine * e, Exchange * x) {
+  if (x->tunnel && x->end_wanted && !x->over) {
+    x->half = 1;
+  } else {
+    complete(e, x);
+  }
+}
+
 static void take_head(GHCLI_Engine * e, Exchange * x, const GHTTP_H2Event * ev) {
   const GHTTP_Response * const m = ghttp_h2_conn_response(of(e)->conn);
   GHCLI_EngineHead head = {.major = 2,
@@ -503,15 +545,22 @@ static void take_head(GHCLI_Engine * e, Exchange * x, const GHTTP_H2Event * ev) 
     return;
   }
   x->head_done = 1;
+  if (ev->tunnel) {
+    x->tunnel = 1;
+    x->sent = 0;
+    ghcli_engine_open_tunnel(x->stream);
+  } else if (x->upgrade) {
+    x->end_wanted = 1; // It said no, and there is nothing to send.
+  }
   // As in HTTP/1.1: it refuses the content, or was to say whether to send it.
-  if (!x->over && (x->held || head.status >= 300)) {
+  if (!x->over && !x->upgrade && (x->held || head.status >= 300)) {
     x->stopped = 1;
     x->held = 0;
     ghcli_engine_stop_sending(x->stream);
     head.content_stopped = 1;
   }
   if (ghcli_engine_report_head(x->stream, &head) && ev->end_stream) {
-    complete(e, x);
+    all_came(e, x);
   }
 }
 
@@ -522,7 +571,7 @@ static void take_content(GHCLI_Engine * e, Exchange * x, const GHTTP_H2Event * e
     return;
   }
   if (ev->end_stream) {
-    complete(e, x);
+    all_came(e, x);
   }
 }
 
@@ -573,6 +622,10 @@ static void take_event(GHCLI_Engine * e, const GHTTP_H2Event * ev) {
   H2 * h = of(e);
   if (ev->type == GHTTP_H2_EVENT_GOAWAY) {
     turn_away(e, ev->error_code);
+    return;
+  }
+  if (ev->type == GHTTP_H2_EVENT_SETTINGS) {
+    h->settled = 1;
     return;
   }
   if (ev->type == GHTTP_H2_EVENT_PING_ACK) {
@@ -677,7 +730,8 @@ static void h2_output_consume(GHCLI_Engine * e, size_t n) {
   h->given += n;
   h->wrote_ms = e->now_ms;
   for (Exchange * x = h->first; x != NULL; x = x->next) {
-    if (x->over && !x->sent && h->given >= x->over_at) {
+    if ((x->over || (x->upgrade && x->ask == NULL && !x->head_done)) && !x->sent &&
+        h->given >= x->over_at) {
       x->sent = 1;
       x->sent_ms = e->now_ms;
     }
@@ -697,6 +751,11 @@ static uint64_t waiting_until(
   *out_setting = NULL;
   if (x->ask != NULL) {
     // For the PING, or for a place among the streams: a slow response ahead has a time.
+    // But a server that never sends its settings has none.
+    if (x->upgrade && !of(e)->settled) {
+      *out_setting = "response_head_ms";
+      return later(x->asked_ms, e->timeouts.response_head_ms);
+    }
     return GHCLI_NO_DEADLINE;
   }
   if (x->held) {
@@ -864,6 +923,7 @@ const GHCLI_EngineOps * ghcli_engine_h2_ops(void) {
       .trailers = h2_trailers,
       .consume = h2_consume,
       .cancel = h2_cancel,
+      .tunnels = h2_tunnels,
       .reusable = h2_reusable,
       .drain = h2_drain,
       .closing = h2_closing,

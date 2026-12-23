@@ -27,6 +27,9 @@
  * request is; `head_done` and the parser say how far the response is. The exchange
  * ends with the response. After it, the connection carries another request only if
  * everything about this one was complete.
+ *
+ * After a 101 that was asked for, the connection is the stream's: what arrives is content
+ * and what is sent is output, until either side ends it.
  */
 
 #include <ghoti.io/http-client/macros.h>
@@ -69,6 +72,9 @@ typedef struct H1 {
   int stopped;              // The rest of the content is not sent.
   int answered;             // Some of a response arrived.
   int interim;              // The message being read is a 1xx.
+  int upgrade;              // Another protocol was asked for.
+  int tunnel;               // And the server has switched to it.
+  int cut_short;            // The server has ended its side of that.
   uint64_t interims;
   int head_done;
   int keep;          // The response lets the connection live.
@@ -122,6 +128,7 @@ static void forget(H1 * h) {
   h->discarding = 0;
   h->send = SEND_DONE;
   h->chunked = h->end_wanted = 0;
+  h->upgrade = h->tunnel = h->cut_short = 0;
   h->touched = h->sent = h->stopped = 0;
   h->answered = h->interim = h->head_done = 0;
   h->interims = 0;
@@ -197,8 +204,9 @@ static void complete(GHCLI_Engine * e, H1 * h, int rest) {
 static GHCLI_Result h1_begin(GHCLI_Engine * e, GHCLI_EngineStream * s,
     const GHCLI_EngineRequest * q) {
   H1 * h = of(e);
-  if (ghcli_engine_method_is(q, "CONNECT")) {
-    return GHCLI_ERR_UNSUPPORTED; // A tunnel is not an exchange.
+  if (ghcli_engine_method_is(q, "CONNECT") ||
+      (q->upgrade != NULL && !ghcli_engine_method_is(q, "GET"))) {
+    return GHCLI_ERR_UNSUPPORTED; // A proxy's tunnel is not made here.
   }
   // RFC 9112 section 6.1: no chunks to a server that may not know them.
   if (q->content == GHCLI_ENGINE_CONTENT_STREAMED && h->peer_is_1_0) {
@@ -224,6 +232,7 @@ static GHCLI_Result h1_begin(GHCLI_Engine * e, GHCLI_EngineStream * s,
   forget(h);
   wrote(e, h, before);
   h->stream = s;
+  h->upgrade = q->upgrade != NULL;
   h->chunked = q->content == GHCLI_ENGINE_CONTENT_STREAMED;
   h->send = !s->sending ? SEND_DONE : expect ? SEND_HOLD : SEND_OPEN;
   return GHCLI_OK;
@@ -243,6 +252,9 @@ static GHTTP_Result finish_content(GHCLI_Engine * e, H1 * h) {
   if (pending(h) == 0) {
     h->sent = 1;
     h->sent_ms = e->now_ms;
+    if (h->tunnel) {
+      complete(e, h, 0);
+    }
   }
   return GHTTP_OK;
 }
@@ -351,8 +363,18 @@ static void take_head(GHCLI_Engine * e, H1 * h) {
       return;
     }
     if (head.status == 101) {
-      // Nothing asked for another protocol (RFC 9110 section 15.2.2).
-      fail(h, GHCLI_ERR_CORRUPT, GHCLI_CAUSE_PROTOCOL, NULL);
+      if (!h->upgrade || !h->sent) {
+        // Nothing asked for another protocol, or not yet (RFC 9110 section 15.2.2).
+        fail(h, GHCLI_ERR_CORRUPT, GHCLI_CAUSE_PROTOCOL, NULL);
+        return;
+      }
+      h->head_done = h->tunnel = 1;
+      h->keep = 0;
+      h->send = SEND_OPEN;
+      if (h->stream != NULL) {
+        ghcli_engine_open_tunnel(h->stream);
+        (void)ghcli_engine_report_head(h->stream, &head);
+      }
       return;
     }
     h->interim = 1;
@@ -462,6 +484,14 @@ static void h1_feed(
     if (h->head_done && allowance(e, h) < most) {
       most = (size_t)allowance(e, h);
     }
+    if (h->tunnel) {
+      if (most == 0) {
+        break;
+      }
+      off += most;
+      (void)ghcli_engine_report_content(h->stream, data + off - most, most);
+      continue;
+    }
     size_t used = 0;
     GHTTP_Event event = GHTTP_EVENT_NEED_MORE;
     const GHTTP_Result r = ghttp_parser_feed(
@@ -496,8 +526,16 @@ static void h1_eof(GHCLI_Engine * e, int clean) {
     shut(h, GHCLI_ENGINE_CLOSE);
     return;
   }
+  if (h->tunnel && clean) {
+    // Of the server's side. What this side has sent and ended may still go.
+    h->cut_short = 1;
+    if (h->send != SEND_DONE) {
+      complete(e, h, 0);
+    }
+    return;
+  }
   GHTTP_Event event = GHTTP_EVENT_NEED_MORE;
-  const GHTTP_Result r = ghttp_parser_finish(h->parser, &event);
+  const GHTTP_Result r = h->tunnel ? GHTTP_ERR_CORRUPT : ghttp_parser_finish(h->parser, &event);
   if (r == GHTTP_ERR_OOM) {
     fail_http(h, r);
   } else if (r == GHTTP_OK && event == GHTTP_EVENT_END && h->head_done && clean) {
@@ -511,7 +549,8 @@ static void h1_eof(GHCLI_Engine * e, int clean) {
 
 static int h1_wants_read(const GHCLI_Engine * e) {
   const H1 * h = of(e);
-  return h->dead == GHCLI_ENGINE_OPEN && (!h->head_done || allowance(e, h) > 0);
+  return h->dead == GHCLI_ENGINE_OPEN && !h->cut_short &&
+      (!h->head_done || allowance(e, h) > 0);
 }
 
 static const uint8_t * h1_output(const GHCLI_Engine * e, size_t * out_len) {
@@ -538,6 +577,10 @@ static void h1_output_consume(GHCLI_Engine * e, size_t n) {
     } else if (h->send == SEND_DONE) {
       h->sent = 1;
       h->sent_ms = e->now_ms;
+      if (h->tunnel) {
+        complete(e, h, 0);
+        return;
+      }
     }
   }
   if (h->stream != NULL && h->send == SEND_OPEN &&
@@ -566,6 +609,9 @@ static uint64_t waiting_until(
   if (pending(h) > 0) {
     *out_setting = "write_stall_ms";
     return later(h->wrote_ms, e->timeouts.write_stall_ms);
+  }
+  if (h->tunnel) {
+    return GHCLI_NO_DEADLINE; // Whoever uses it knows how long to wait.
   }
   if (h->send == SEND_HOLD) {
     *out_setting = "expect_ms";
@@ -637,6 +683,10 @@ static GHCLI_Processed h1_cancel(GHCLI_Engine * e, GHCLI_EngineStream * s) {
 static size_t h1_room(const GHCLI_Engine * e) {
   const H1 * h = of(e);
   return h->dead == GHCLI_ENGINE_OPEN && is_idle(h) ? 1 : 0;
+}
+
+static int h1_tunnels(const GHCLI_Engine * e) {
+  return !of(e)->peer_is_1_0; // RFC 9110 section 7.8
 }
 
 static int h1_reusable(const GHCLI_Engine * e) {
@@ -713,6 +763,7 @@ const GHCLI_EngineOps * ghcli_engine_h1_ops(void) {
       .trailers = h1_trailers,
       .consume = h1_consume,
       .cancel = h1_cancel,
+      .tunnels = h1_tunnels,
       .reusable = h1_reusable,
       .drain = h1_drain,
       .closing = h1_closing,

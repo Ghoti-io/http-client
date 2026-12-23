@@ -132,6 +132,14 @@ GHTTP_Result ghcli_engine_fill(const GHCLI_Allocator * a, GHTTP_Request * to,
   if (r == GHTTP_OK && expect) {
     r = ghttp_headers_add(fields, "Expect", "100-continue");
   }
+  if (r == GHTTP_OK && q->upgrade != NULL && chunked) {
+    r = ghttp_headers_add(fields, "Connection", "Upgrade");
+    if (r == GHTTP_OK) {
+      r = ghttp_headers_add(fields, "Upgrade", q->upgrade);
+    }
+  } else if (r == GHTTP_OK && q->upgrade != NULL) {
+    r = ghttp_request_set_protocol(to, q->upgrade);
+  }
   return r;
 }
 

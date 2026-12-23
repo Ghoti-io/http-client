@@ -165,6 +165,7 @@ typedef struct Partition {
   uint32_t allow;
   uint32_t protocol; // where TLS does not say
   uint32_t forward;  // to a proxy as one, and not as a server
+  uint32_t tunnel;   // it is not given back
 } Partition;
 
 // How long requests wait for the first connection to a server that may speak HTTP/2, on
@@ -175,8 +176,9 @@ GNIO_Result ghcli_lane_acquire(GHCLI_Client * client, GCU_Loop * loop,
     const GHCLI_Route * route, GNIO_PoolUse use, GNIO_PoolReadyFn fn, void * user,
     GNIO_PoolWait ** out_wait) {
   const GHCLI_Url * u = ghcli_link_target(route);
-  Partition partition = {
-      0, 0, (uint32_t)route->protocol, route->forward ? 1u : 0u};
+  Partition partition = {.protocol = (uint32_t)route->protocol,
+      .forward = route->forward ? 1u : 0u,
+      .tunnel = route->tunnel ? 1u : 0u};
   if (route->rule != NULL) {
     partition.ruled = 1;
     partition.allow = route->rule->allow;
@@ -197,6 +199,9 @@ GNIO_Result ghcli_lane_acquire(GHCLI_Client * client, GCU_Loop * loop,
   }
   target.partition = &partition;
   target.partition_len = sizeof partition;
+  if (route->tunnel) {
+    target.max_places = (size_t)client->limits.max_websockets_per_key;
+  }
   target.hold_back_ms = route->protocol == GHCLI_PROTOCOL_HTTP1 ? 0 : HOLD_BACK_MS;
 
   (void)GCU_MUTEX_LOCK(client->lock);

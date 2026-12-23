@@ -34,6 +34,11 @@
  * content, trailers, and one end. Any call that takes a time may make them. After
  * the end the engine holds no pointer to the stream, so on_end may free it.
  *
+ * **A tunnel.** The answer to a request with an `upgrade` is a head like any other, unless
+ * it is the one that switches: 101 in HTTP/1.1, a 2xx in HTTP/2. From that head on,
+ * ghcli_engine_send() takes octets for the other end and content is what comes from it.
+ * Each side ends for itself, and nothing here times a silence in between.
+ *
  * **From inside a report** a handler may call what acts on a stream, for its own
  * stream or another, and may begin one. It may not call ghcli_engine_feed(),
  * _eof(), _tick(), _output_consume() or _destroy(): the first four return
@@ -97,6 +102,12 @@ typedef struct GHCLI_EngineRequest {
   GHCLI_EngineContent content;
   uint64_t content_length; ///< For ::GHCLI_ENGINE_CONTENT_LENGTH.
   int expect_continue; ///< Send `Expect: 100-continue` and wait for the answer.
+  /**
+   * The protocol to switch to, such as "websocket"; NULL for an exchange. The method is GET
+   * in HTTP/1.1, with an `Upgrade` (RFC 9110 section 7.8), and CONNECT in HTTP/2, with a
+   * `:protocol` (RFC 8441 section 4). There is no content.
+   */
+  const char * upgrade;
 } GHCLI_EngineRequest;
 
 // ---- What comes of it -------------------------------------------------------------
@@ -161,6 +172,7 @@ struct GHCLI_EngineStream {
   GHTTP_SentLength sent; ///< The request's content.
   int sending;           ///< The content has not ended.
   int streamed;          ///< Trailers may follow it.
+  int tunnel;            ///< The server has switched.
   int short_taken;       ///< on_room is owed.
   uint64_t unread;       ///< Reported and not consumed.
   GHCLI_EngineWatch * watch;
@@ -214,6 +226,9 @@ typedef struct GHCLI_EngineOps {
   /** Forget the stream, telling the server where the protocol can, and say whether
    *  the server may have acted on it. engine.c reports the end. */
   GHCLI_Processed (*cancel)(GHCLI_Engine * engine, GHCLI_EngineStream * stream);
+  /** Whether a request with an `upgrade` can be answered with a tunnel, as far as this end
+   *  knows: 1, 0, or -1 while the server has not said. */
+  int (*tunnels)(const GHCLI_Engine * engine);
   /** A request can be begun when those in progress have ended. */
   int (*reusable)(const GHCLI_Engine * engine);
   /** Begin nothing more, and close when the streams have ended. */
@@ -254,6 +269,8 @@ int ghcli_engine_report_trailers(
     GHCLI_EngineStream * stream, const GHTTP_Headers * trailers);
 /** Does nothing for a stream that was not refused any octet since the last. */
 int ghcli_engine_report_room(GHCLI_EngineStream * stream);
+/** The server switches: octets go both ways from here on. Before the head is reported. */
+void ghcli_engine_open_tunnel(GHCLI_EngineStream * stream);
 /** The server wants no more of the request's content. Makes no report. */
 void ghcli_engine_stop_sending(GHCLI_EngineStream * stream);
 /** The protocol has let go of the stream already. */
@@ -314,6 +331,9 @@ uint64_t ghcli_engine_next_deadline(const GHCLI_Engine * engine);
 /** @brief Whether ghcli_engine_begin() would take @p request, on any engine. */
 int ghcli_engine_request_is_good(const GHCLI_EngineRequest * request);
 
+/** @brief Whether the connection can carry a tunnel: 1, 0, or -1 when it is not known yet. */
+int ghcli_engine_tunnels(const GHCLI_Engine * engine);
+
 /** @brief How many more requests can be begun now. */
 size_t ghcli_engine_room(const GHCLI_Engine * engine);
 
@@ -326,7 +346,9 @@ size_t ghcli_engine_room(const GHCLI_Engine * engine);
  * with a field that holds a secret (section 9.3.8); a field that could
  * split the head; and a field that the library writes, which are `Host`,
  * `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`,
- * `Proxy-Connection`, `TE`, `Upgrade` and `Expect`.
+ * `Proxy-Connection`, `TE`, `Upgrade` and `Expect`. A CONNECT without an `upgrade`, or an
+ * `upgrade` with the other version's method or where the server is known not to take one,
+ * is ::GHCLI_ERR_UNSUPPORTED.
  *
  * @return ::GHCLI_OK; ::GHCLI_ERR_INVALID; ::GHCLI_ERR_LIMIT when there is no room;
  *         or the protocol's. After a failure nothing is reported.

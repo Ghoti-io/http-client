@@ -49,6 +49,14 @@
  * is how many (`proxies`), the one that failed (`failed`), why (`why`), the status
  * (`said`) or the reply (`socks`) it refused with, how it was told who asks
  * (`knows`), and the version of TLS with it (`ptls`).
+ *
+ * Two words in place of a method open a WebSocket, which `--compress` offers to compress.
+ * SAY sends `--bytes`, or `--size` octets, as one message, and closes with 1000 when it has
+ * as much back. ECHO sends back whatever comes until the server closes. What came is
+ * reported as content is, with the number of messages (`messages`), the code of the end
+ * (`code`), whether the server took the compression (`compressed`) and why its answer
+ * was none (`refusal`). `--cases FROM TO` opens one for each number there, one after
+ * another, with `@@` in the URL standing for it, and `opened` says how many were.
  */
 
 #include <ghoti.io/http-client/http-client.h>
@@ -81,6 +89,17 @@ typedef struct Ask {
   char text[400];
   int decoded;
   GHCLI_End end;
+  int echoes;           ///< Of a WebSocket: send back what comes.
+  int messages;
+  int compressed;
+  int opened;
+  unsigned code;
+  const char * refusal;
+  const char * said; ///< What SAY sends, or NULL for the text.
+  char * back;       ///< The message that is on its way back,
+  size_t back_len;   ///< its length,
+  size_t back_sent;  ///< how much of it was taken,
+  int back_binary;   ///< and its kind.
 } Ask;
 
 // The octet at @p at of the endless text "0000000\n0000001\n...".
@@ -175,6 +194,114 @@ static void on_end(void * user, GHCLI_Request * r, const GHCLI_End * end) {
   a->done = 1;
 }
 
+// ---- WebSockets ------------------------------------------------------------------------
+
+/** The largest message of a case. */
+#define MESSAGE_MAX ((uint64_t)32 * 1024 * 1024)
+
+// Nothing more is read until it has all been taken.
+static void ws_back(Ask * a, GHCLI_WebSocket * ws) {
+  size_t taken = 0;
+  if (ghcli_ws_send(ws, a->back_binary, a->back + a->back_sent,
+          a->back_len - a->back_sent, 1, &taken) != GHCLI_OK) {
+    ghcli_ws_resume(ws); // It is over, or the message was refused.
+    return;
+  }
+  a->back_sent += taken;
+  if (a->back_sent < a->back_len) {
+    ghcli_ws_pause(ws);
+    return;
+  }
+  free(a->back);
+  a->back = NULL;
+  ghcli_ws_resume(ws);
+}
+
+static void ws_say(Ask * a, GHCLI_WebSocket * ws) {
+  while (a->sent < a->size) {
+    char part[4096];
+    size_t n = 0;
+    while (n < sizeof part && a->sent + n < a->size) {
+      part[n] = a->said != NULL ? a->said[a->sent + n] : text_at(a->sent + n);
+      n++;
+    }
+    size_t taken = 0;
+    if (ghcli_ws_send(ws, a->said == NULL, part, n, a->sent + n == a->size, &taken) !=
+        GHCLI_OK) {
+      return;
+    }
+    a->sent += taken;
+    if (taken < n) {
+      return;
+    }
+  }
+}
+
+static void ws_on_open(void * user, GHCLI_WebSocket * ws, const GHCLI_WsOpened * opened) {
+  Ask * a = user;
+  a->opened = 1;
+  a->compressed = opened->compressed;
+  a->version = opened->head->major;
+  if (!a->echoes) {
+    ws_say(a, ws);
+  }
+}
+
+static void ws_on_room(void * user, GHCLI_WebSocket * ws) {
+  Ask * a = user;
+  if (a->back != NULL) {
+    ws_back(a, ws);
+  } else if (!a->echoes) {
+    ws_say(a, ws);
+  }
+}
+
+static void ws_on_message(
+    void * user, GHCLI_WebSocket * ws, const GHCLI_WsMessage * message) {
+  Ask * a = user;
+  a->messages++;
+  for (size_t i = 0; i < message->len; i++) {
+    if (a->bytes + 1 < sizeof a->text) {
+      a->text[a->bytes] = (char)message->data[i];
+    }
+    a->bytes++;
+    a->hash = (a->hash ^ message->data[i]) * UINT64_C(0x100000001b3);
+  }
+  if (!a->echoes) {
+    if (a->bytes >= a->size) {
+      (void)ghcli_ws_close(ws, 1000, NULL, 0);
+    }
+    return;
+  }
+  a->back = malloc(message->len + 1);
+  if (a->back == NULL) {
+    (void)ghcli_ws_cancel(ws);
+    return;
+  }
+  if (message->len > 0) {
+    memcpy(a->back, message->data, message->len);
+  }
+  a->back_len = message->len;
+  a->back_sent = 0;
+  a->back_binary = message->binary;
+  ws_back(a, ws);
+}
+
+static void ws_on_end(void * user, GHCLI_WebSocket * ws, const GHCLI_WsEnd * end) {
+  (void)ws;
+  Ask * a = user;
+  a->end = *end->request;
+  a->end.result = end->result;
+  a->end.cause = end->cause;
+  a->status = end->status;
+  a->code = end->code;
+  a->refusal = end->refusal;
+  if (end->fields != NULL) {
+    copy_field(end->fields, "server", a->server, sizeof a->server);
+  }
+  a->done = 1;
+}
+
 // The whole of a small file; the memory goes with the process.
 static size_t slurp(const char * path, void ** out) {
   static unsigned char all[4][8192];
@@ -241,8 +368,11 @@ int main(int argc, char ** argv) {
   const char * ca = NULL;
   const char * cert = NULL;
   const char * key = NULL;
+  int compress = 0;
   int times = 1;
   int again = 0;
+  int case_from = 0;
+  int case_to = 0;
   int at_once = 1;
   int from = 0;
   int to = 0;
@@ -297,6 +427,11 @@ int main(int argc, char ** argv) {
       p->allow_old_digest = p->kind != GHCLI_PROXY_SOCKS5;
     } else if (strcmp(argv[i], "--proxy-ahead") == 0 && proxy_count > 0) {
       proxies[proxy_count - 1].ahead = 1;
+    } else if (strcmp(argv[i], "--compress") == 0) {
+      compress = 1;
+    } else if (strcmp(argv[i], "--cases") == 0 && i + 2 < argc) {
+      case_from = atoi(argv[++i]);
+      case_to = atoi(argv[++i]);
     } else if (strcmp(argv[i], "--again") == 0) {
       again = 1;
     } else if (strcmp(argv[i], "--redirects") == 0 && i + 1 < argc) {
@@ -305,6 +440,7 @@ int main(int argc, char ** argv) {
       o.content_kind = GHCLI_CONTENT_BYTES;
       o.content = argv[++i];
       o.content_length = strlen(argv[i]);
+      a.said = argv[i];
     } else if (strcmp(argv[i], "--as-sent") == 0) {
       o.as_sent = 1;
     } else if ((strcmp(argv[i], "--size") == 0 || strcmp(argv[i], "--stream") == 0) &&
@@ -315,6 +451,14 @@ int main(int argc, char ** argv) {
     } else {
       break;
     }
+  }
+  const int say = i < argc && strcmp(argv[i], "SAY") == 0;
+  a.echoes = i < argc && strcmp(argv[i], "ECHO") == 0;
+  if (a.said != NULL && say) {
+    a.size = o.content_length;
+  }
+  if (case_from != 0) {
+    times = case_to - case_from + 1;
   }
   if (argc - i != 2 || times < 1 || at_once < 1 || at_once > AT_ONCE_MAX || from < 0 || to < from) {
     fprintf(stderr, "usage: ask [options] METHOD URL\n");
@@ -342,8 +486,8 @@ int main(int argc, char ** argv) {
       .on_room = on_room,
       .on_rewind = again ? on_rewind : NULL,
       .on_end = on_end};
-  GHCLI_Result r =
-      ghcli_url_parse(argv[i + 1], strlen(argv[i + 1]), NULL, &url);
+  GHCLI_Result r = (say || a.echoes ? ghcli_ws_url_parse : ghcli_url_parse)(
+      argv[i + 1], strlen(argv[i + 1]), NULL, &url);
   o.url = url;
   const char * problem = NULL;
   who.origin = url;
@@ -362,6 +506,22 @@ int main(int argc, char ** argv) {
   }
   static Ask all[AT_ONCE_MAX];
   static GHCLI_Request * requests[AT_ONCE_MAX];
+  static GHCLI_WebSocket * sockets[AT_ONCE_MAX];
+  GHCLI_WsOptions ws;
+  ghcli_ws_options_default(&ws);
+  ws.url = url;
+  ws.fields = o.fields;
+  ws.field_count = o.field_count;
+  ws.compress = compress;
+  ws.compress_min_bytes = 0;
+  ws.max_message_bytes = ws.max_frame_bytes = MESSAGE_MAX;
+  ws.max_fragments = 1 << 20;
+  ws.protocol = o.protocol;
+  ws.handler = (GHCLI_WsHandler){.on_open = ws_on_open,
+      .on_message = ws_on_message,
+      .on_room = ws_on_room,
+      .on_end = ws_on_end};
+  int opened = 0;
   const Ask fresh = a;
   Ask first = a;
   int same = 0;
@@ -377,6 +537,29 @@ int main(int argc, char ** argv) {
     }
     for (int k = 0; k < at_once; k++) {
       all[k] = fresh;
+      if (say || a.echoes) {
+        GHCLI_Url * one = NULL;
+        ws.user = &all[k];
+        if (case_from != 0) {
+          char to[600];
+          const char * const at = strstr(argv[i + 1], "@@");
+          const int len = at == NULL ? -1 : snprintf(to, sizeof to, "%.*s%d%s",
+              (int)(at - argv[i + 1]), argv[i + 1], case_from + n, at + 2);
+          if (len < 0 || (size_t)len >= sizeof to ||
+              ghcli_ws_url_parse(to, (size_t)len, NULL, &one) != GHCLI_OK) {
+            fprintf(stderr, "ask: a URL for --cases has @@\n");
+            return 2;
+          }
+          ws.url = one;
+        }
+        r = ghcli_ws_open(client, loop, &ws, &sockets[k]);
+        ghcli_url_free(one);
+        if (r != GHCLI_OK) {
+          fprintf(stderr, "ask: %s\n", ghcli_result_string(r));
+          return 2;
+        }
+        continue;
+      }
       o.user = &all[k];
       if ((r = ghcli_request_create(client, &o, &requests[k])) != GHCLI_OK ||
           (r = ghcli_request_start(requests[k], loop)) != GHCLI_OK) {
@@ -389,7 +572,13 @@ int main(int argc, char ** argv) {
         (void)gcu_loop_run_once(loop, 1000);
       }
       ghcli_request_release(requests[k]);
+      ghcli_ws_release(sockets[k]);
+      requests[k] = NULL;
+      sockets[k] = NULL;
       a = all[k];
+      free(a.back);
+      a.back = NULL;
+      opened += a.opened;
       if (n == 0 && k == 0) {
         first = a;
       }
@@ -415,6 +604,7 @@ int main(int argc, char ** argv) {
          "\ttls=%04x\tresumed=%d\tshown=%d\tfailure=%d\talert=%u"
          "\tsame=%d\treused=%d\tattempts=%d\tauth=%s"
          "\tproxies=%zu\tfailed=%zu\twhy=%s\tsaid=%d\tsocks=%d\tknows=%s\tptls=%04x"
+         "\tmessages=%d\tcode=%u\tcompressed=%d\topened=%d\trefusal=%s"
          "\tredirects=%u\tdecoded=%d\ttext=%s\n",
       a.status, a.version, ghcli_cause_string(a.end.cause), ghcli_phase_string(a.end.phase),
       (int)a.end.processed, a.bytes, a.hash, a.interim, a.stopped, a.read, a.server,
@@ -424,6 +614,7 @@ int main(int argc, char ** argv) {
       ghcli_auth_scheme_string(a.end.auth), a.end.proxy.count, a.end.proxy.failed,
       ghcli_cause_string(a.end.proxy.cause), a.end.proxy.status, a.end.proxy.socks_reply,
       ghcli_auth_scheme_string(a.end.proxy.auth), (unsigned)a.end.proxy.tls.version,
+      a.messages, a.code, a.compressed, opened, a.refusal != NULL ? a.refusal : "",
       (unsigned)a.end.redirects, a.decoded, a.text);
   return 0;
 }

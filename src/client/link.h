@@ -34,6 +34,7 @@
 #include <ghoti.io/http-client/macros.h>
 
 #include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/cutil/socket.h>
 #include <ghoti.io/net/address.h>
 #include <ghoti.io/net/dial.h>
 #include <ghoti.io/net/pool.h>
@@ -58,6 +59,7 @@ typedef struct GHCLI_Route {
   int anonymous; ///< No certificate of the client's: another origin sent it here.
   GHCLI_Way * way; ///< The proxies to go through; NULL for none. Then there is no `rule`.
   int forward; ///< The last of them is sent the request, to pass it on.
+  int tunnel;  ///< A connection of HTTP/1.1 that becomes one: kept apart, with its own cap.
 } GHCLI_Route;
 
 /**
@@ -178,6 +180,12 @@ void ghcli_link_heard(GHCLI_Link * link, const GHTTP_Headers * fields);
 
 /** Give back a place on it that the pool gave, without a request. */
 void ghcli_link_decline(GHCLI_Link * link);
+
+/** Where it is connected to, as an address and a port; empty through a proxy. */
+void ghcli_link_place(const GHCLI_Link * link, char place[GCU_SOCKET_ADDRESS_STRING_MAX]);
+/** The same of a URL's own address; empty for a name. */
+void ghcli_link_url_place(
+    const GHCLI_Url * url, char place[GCU_SOCKET_ADDRESS_STRING_MAX]);
 
 /** Whether a name is this machine, and dialed as that without being looked up. */
 int ghcli_link_is_localhost(const GHCLI_Url * url);

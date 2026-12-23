@@ -48,6 +48,7 @@
 #include <ghoti.io/net/pool.h>
 #include <ghoti.io/security/random.h>
 
+#include <stdio.h>
 #include <string.h>
 
 #include "../auth/auth.h"
@@ -59,6 +60,24 @@
 #include "link.h"
 #include "redirect.h"
 #include "retry.h"
+#include "turn.h"
+
+/** How often one that waits for its turn looks by itself: a wake can fail. */
+#define TURN_RECHECK_MS 1000u
+
+/** What a request has that is to become a tunnel. */
+typedef struct Tunnel {
+  GHCLI_TunnelUse use;
+  int open;
+  int http1;        // no connection of HTTP/2 is there for it
+  int looking;      // for one, in the pool
+  GHCLI_Turn by_name;
+  GHCLI_Turn by_address;
+  uint64_t turn_until; // when it has waited too long; 0 when it does not
+  GCU_Loop_Op wake;
+  int woken;        // `wake` is in flight; under the client's lock
+  uint64_t alarm_at;
+} Tunnel;
 
 struct GHCLI_Request {
   GHCLI_Route route; // first, as ghcli_lane_acquire() has it
@@ -154,6 +173,7 @@ struct GHCLI_Request {
   int proxy_said; // the response is a proxy's 407, which ends the request
   char * absolute; // the target for a proxy that passes it on; NULL when none does
   size_t absolute_len;
+  Tunnel * tunnel; // NULL for an exchange
 };
 
 // ---- Names ------------------------------------------------------------------------
@@ -201,6 +221,7 @@ static void unref(GHCLI_Request * r) {
   ghttp_headers_destroy(r->trailers);
   gcu_allocator_free(c->alloc, r->text);
   gcu_allocator_free(c->alloc, r->place);
+  gcu_allocator_free(c->alloc, r->tunnel);
   ghcli_url_free(r->next.to);
   ghcli_url_free(r->url);
   (void)GCU_MUTEX_DESTROY(r->lock);
@@ -229,6 +250,28 @@ static void enter(GHCLI_Request * r) {
 }
 
 static void leave(GHCLI_Request * r);
+
+void ghcli_request_enter(GHCLI_Request * r) {
+  enter(r);
+}
+
+void ghcli_request_leave(GHCLI_Request * r) {
+  leave(r);
+}
+
+int ghcli_request_is_heard(const GHCLI_Request * r) {
+  return heard(r);
+}
+
+// ---- Turns ------------------------------------------------------------------------
+
+static void give_turns(GHCLI_Request * r) {
+  if (r->tunnel != NULL) {
+    ghcli_turn_give(r->client, &r->tunnel->by_address);
+    ghcli_turn_give(r->client, &r->tunnel->by_name);
+    r->tunnel->turn_until = 0;
+  }
+}
 
 // ---- The end ----------------------------------------------------------------------
 
@@ -299,6 +342,7 @@ static void finish(GHCLI_Request * r, GHCLI_Result result, GHCLI_Cause cause,
   r->over = 1;
   (void)GCU_MUTEX_UNLOCK(r->lock);
   const GHCLI_Phase phase = phase_now(r);
+  give_turns(r);
   if (r->wait != NULL) {
     note(r, coming(r));
     (void)gnio_pool_cancel(r->wait);
@@ -693,8 +737,8 @@ static int set_way(GHCLI_Request * r) {
   const size_t count = ghcli_proxy_chain_count(chain);
   GHCLI_Result result = ghcli_way_get(c, chain, &route->way);
   r->proxy.count = count;
-  route->forward = result == GHCLI_OK && r->url->scheme == GHCLI_SCHEME_HTTP &&
-      r->protocol != GHCLI_PROTOCOL_HTTP2 &&
+  route->forward = result == GHCLI_OK && r->tunnel == NULL &&
+      r->url->scheme == GHCLI_SCHEME_HTTP && r->protocol != GHCLI_PROTOCOL_HTTP2 &&
       ghcli_proxy_chain_at(chain, count - 1)->kind != GHCLI_PROXY_SOCKS5;
   if (route->forward) {
     static const char scheme[] = "http://";
@@ -722,6 +766,82 @@ static int set_way(GHCLI_Request * r) {
   return result == GHCLI_OK;
 }
 
+static void wait_for_turn(GHCLI_Request * r) {
+  const uint64_t now = ghcli_now_ms();
+  Tunnel * t = r->tunnel;
+  if (t->turn_until == 0) {
+    const uint64_t most = r->client->timeouts.pool_wait_ms;
+    t->turn_until = most < GHCLI_NO_DEADLINE - now ? now + most : GHCLI_NO_DEADLINE;
+  }
+  if (now >= t->turn_until) {
+    ghcli_request_fail(r, GHCLI_ERR_IO, GHCLI_CAUSE_TIMEOUT, "pool_wait_ms");
+    return;
+  }
+  const uint64_t left = t->turn_until - now;
+  r->retry_at = now + (left < TURN_RECHECK_MS ? left : TURN_RECHECK_MS);
+}
+
+// Whether it may go on to @p place now. If not it waits, or that was one too many.
+static int take_turn(GHCLI_Request * r, GHCLI_Turn * turn, const char * place) {
+  const int has = ghcli_turn_take(r->client, turn, place);
+  if (has < 0) {
+    ghcli_request_fail(r, GHCLI_ERR_LIMIT, GHCLI_CAUSE_LIMIT, "max_waiting");
+  } else if (has == 0) {
+    wait_for_turn(r);
+  }
+  return has > 0;
+}
+
+// RFC 6455 section 4.1, before anything is looked up: a place by the name it was given.
+static int take_name(GHCLI_Request * r) {
+  char place[GHCLI_PLACE_MAX];
+  _Static_assert(sizeof place >= GCU_SOCKET_ADDRESS_STRING_MAX, "or an address");
+  ghcli_link_url_place(r->url, place);
+  if (place[0] == '\0') {
+    (void)snprintf(place, sizeof place, "%s:%u", r->url->host, (unsigned)r->url->port);
+  }
+  return take_turn(r, &r->tunnel->by_name, place);
+}
+
+// And once it is known where the name led, for others have led there too. The connection
+// goes back while it waits.
+static int take_address(GHCLI_Request * r, GHCLI_Link * l) {
+  char place[GCU_SOCKET_ADDRESS_STRING_MAX];
+  GHCLI_Turn * turn = &r->tunnel->by_address;
+  ghcli_link_place(l, place);
+  if (place[0] == '\0' || strcmp(place, r->tunnel->by_name.place) == 0) {
+    return 1;
+  }
+  if (turn->listed && strcmp(turn->place, place) != 0) {
+    ghcli_turn_give(r->client, turn);
+  }
+  return take_turn(r, turn, place);
+}
+
+// Which connection a tunnel is to have. 0 when it waits for its turn, or has ended.
+static int set_tunnel_route(GHCLI_Request * r, GNIO_PoolUse * use) {
+  Tunnel * t = r->tunnel;
+  GHCLI_Protocol * protocol = &r->route.protocol;
+  t->looking = 0;
+  if (*protocol == GHCLI_PROTOCOL_ANY && !t->http1 && *use == GNIO_POOL_ANY) {
+    t->looking = 1;
+    *use = GNIO_POOL_OPEN;
+  } else if (*protocol == GHCLI_PROTOCOL_ANY) {
+    *protocol = GHCLI_PROTOCOL_HTTP1;
+  }
+  r->route.tunnel = *protocol == GHCLI_PROTOCOL_HTTP1;
+  if (!r->route.tunnel) {
+    return 1;
+  }
+  // It may have waited because of its address, which it then has before a connection.
+  if (!take_name(r) ||
+      (t->by_address.listed && !take_turn(r, &t->by_address, t->by_address.place))) {
+    return 0;
+  }
+  t->turn_until = 0;
+  return 1;
+}
+
 // Wait for a connection.
 static void attempt(GHCLI_Request * r, GNIO_PoolUse use) {
   if (is_insecure(r)) {
@@ -732,6 +852,9 @@ static void attempt(GHCLI_Request * r, GNIO_PoolUse use) {
       : r->url->scheme != GHCLI_SCHEME_HTTPS || ghcli_origins_is_old(r->client, r->url)
       ? GHCLI_PROTOCOL_HTTP1
       : GHCLI_PROTOCOL_ANY;
+  if (r->tunnel != NULL && !set_tunnel_route(r, &use)) {
+    return;
+  }
   switch (ghcli_lane_acquire(
       r->client, r->loop, &r->route, use, on_ready, r, &r->wait)) {
   case GNIO_OK:
@@ -759,6 +882,7 @@ static void again(GHCLI_Request * r, GHCLI_RetryHow how) {
   memset(&r->tls, 0, sizeof r->tls);
   r->proxy = (GHCLI_ProxyReport){.count = r->proxy.count};
   if (how == GHCLI_RETRY_LATER) {
+    give_turns(r); // Whoever waits need not wait for this too.
     r->retry_at = ghcli_now_ms() + r->delay_ms;
     return;
   }
@@ -1010,6 +1134,14 @@ static void tell_final(GHCLI_Request * r, const GHCLI_EngineHead * head) {
     }
     told.decoded = 1;
   }
+  if (r->tunnel != NULL) {
+    give_turns(r); // It is open, or it failed.
+    if (r->stream.tunnel) {
+      r->tunnel->open = 1;
+      r->total_at = GHCLI_NO_DEADLINE;
+      r->streams = 1;
+    }
+  }
   if (r->handler.on_head != NULL && heard(r)) {
     r->handler.on_head(r->user, r, &told);
   }
@@ -1147,7 +1279,13 @@ static void tell_end(void * user, const GHCLI_EngineEnd * end) {
         : decide(r,
               (GHCLI_RetryFacts){.cause = end->cause, .processed = end->processed},
               NULL);
-    if (how == GHCLI_RETRY_STOP && r->decoder != NULL) {
+    if (how == GHCLI_RETRY_STOP && ghcli_request_is_tunnel(r) && heard(r)) {
+      // What came may wait to be read, so the one that reads it says when it is over.
+      r->over_there = 1;
+      r->there = *end;
+      r->worst = GHCLI_PROCESSED_YES;
+      r->tunnel->use.over(r->user, end->result, end->cause, end->setting);
+    } else if (how == GHCLI_RETRY_STOP && r->decoder != NULL) {
       // Some of the content may wait to be read.
       r->over_there = 1;
       r->there = *end;
@@ -1173,18 +1311,124 @@ static const GHCLI_EngineHandler HANDLER = {.on_interim = tell_interim,
     .on_room = tell_room,
     .on_end = tell_end};
 
+// ---- A tunnel's -------------------------------------------------------------------------
+
+int ghcli_request_is_tunnel(const GHCLI_Request * r) {
+  return r->tunnel != NULL && r->tunnel->open;
+}
+
+void ghcli_request_alarm(GHCLI_Request * r, uint64_t at_ms) {
+  r->tunnel->alarm_at = at_ms;
+}
+
+void ghcli_request_cut_tunnel(GHCLI_Request * r) {
+  if (r->stream.engine != NULL) {
+    GHCLI_Link * l = r->link;
+    ghcli_link_enter(l);
+    (void)ghcli_engine_cancel(&r->stream, ghcli_now_ms());
+    ghcli_link_leave(l);
+  }
+}
+
+void ghcli_request_close_tunnel(GHCLI_Request * r, GHCLI_Result result,
+    GHCLI_Cause cause, const char * setting) {
+  if (r->over_there) {
+    finish(r, result, cause, GHCLI_PROCESSED_YES, setting, r->there.code);
+  }
+}
+
+// Whether a tunnel can be asked for on the connection it was given. If not the connection
+// goes back, and it looks for another or waits.
+static int may_ask(GHCLI_Request * r, GHCLI_Link * l) {
+  Tunnel * t = r->tunnel;
+  const int http2 = l->protocol == GHCLI_PROTOCOL_HTTP2;
+  if (t->looking && !(http2 && ghcli_engine_tunnels(l->engine) == 1)) {
+    t->http1 = 1;
+    ghcli_link_decline(l);
+    attempt(r, GNIO_POOL_ANY);
+    return 0;
+  }
+  if (!http2 && !take_address(r, l)) {
+    ghcli_link_decline(l);
+    return 0;
+  }
+  r->ask.method = http2 ? "CONNECT" : "GET"; // which an answer to a challenge is made for
+  r->ask.method_len = strlen(r->ask.method);
+  return 1;
+}
+
+// Add what asks for it. 0 when that failed, which was said.
+static int ask_for_tunnel(GHCLI_Request * r, const GHCLI_Link * l,
+    GHCLI_EngineField * fields, GHCLI_EngineRequest * q) {
+  const GHCLI_Field * own = NULL;
+  size_t count = 0;
+  GHCLI_Result result = r->tunnel->use.ask(
+      r->user, l->protocol == GHCLI_PROTOCOL_HTTP2, &own, &count);
+  if (result == GHCLI_OK && count > GHCLI_TUNNEL_FIELDS_MAX) {
+    result = GHCLI_ERR_INTERNAL;
+  }
+  if (result != GHCLI_OK) {
+    ghcli_request_fail(r, result,
+        result == GHCLI_ERR_OOM ? GHCLI_CAUSE_MEMORY : GHCLI_CAUSE_INTERNAL, NULL);
+    return 0;
+  }
+  if (count > 0) {
+    memcpy(fields + q->field_count, own, count * sizeof *own);
+    q->field_count += count;
+  }
+  q->upgrade = r->tunnel->use.protocol;
+  return 1;
+}
+
+static void on_wake(GCU_Loop_Op * op, void * user) {
+  (void)op;
+  GHCLI_Request * r = user;
+  (void)GCU_MUTEX_LOCK(r->client->lock);
+  r->tunnel->woken = 0;
+  (void)GCU_MUTEX_UNLOCK(r->client->lock);
+  enter(r);
+  if (!r->ended && r->tunnel->turn_until != 0) {
+    attempt(r, GNIO_POOL_ANY);
+  }
+  leave(r);
+  unref(r);
+}
+
+// The client's lock is held, and the request is waiting, so it has not ended.
+static void wake(void * user) {
+  GHCLI_Request * r = user;
+  Tunnel * t = r->tunnel;
+  if (!t->woken) {
+    ref(r);
+    t->woken = 1;
+    if (gcu_loop_post(r->loop, &t->wake) != GCU_LOOP_OK) {
+      t->woken = 0; // It looks by itself.
+      (void)gcu_atomic_int_fetch_sub(&r->refs, 1); // never the last: its run has one
+    }
+  }
+}
+
 // ---- Its connection ---------------------------------------------------------------------
 
 static void start_on(GHCLI_Request * r, GHCLI_Link * l) {
   ghcli_link_enter(l);
+  if (r->tunnel != NULL && !may_ask(r, l)) {
+    ghcli_link_leave(l);
+    return;
+  }
   if (!say_who(r)) {
     ghcli_link_decline(l);
     ghcli_link_leave(l);
     return;
   }
   GHCLI_EngineRequest q = r->ask;
-  // fill() left room for both.
+  // fill() left room for all of them.
   GHCLI_EngineField * fields = (GHCLI_EngineField *)(uintptr_t)q.fields;
+  if (r->tunnel != NULL && !ask_for_tunnel(r, l, fields, &q)) {
+    ghcli_link_decline(l);
+    ghcli_link_leave(l);
+    return;
+  }
   if (r->who.answer.value != NULL) {
     fields[q.field_count++] = (GHCLI_EngineField){
         "Authorization", 13, r->who.answer.value, r->who.answer.len, 1};
@@ -1246,6 +1490,10 @@ static void on_ready(void * user, GNIO_PoolWait * wait, GNIO_PoolOutcome outcome
       ghcli_request_fail(r, GHCLI_ERR_INTERNAL, GHCLI_CAUSE_INTERNAL, NULL);
     }
     break;
+  case GNIO_POOL_NONE:
+    r->tunnel->http1 = 1;
+    attempt(r, GNIO_POOL_ANY);
+    break;
   case GNIO_POOL_TIMED_OUT:
     ghcli_request_fail(r, GHCLI_ERR_IO, GHCLI_CAUSE_TIMEOUT, "pool_wait_ms");
     break;
@@ -1259,7 +1507,10 @@ static void on_ready(void * user, GNIO_PoolWait * wait, GNIO_PoolOutcome outcome
 // ---- The timer ----------------------------------------------------------------------------
 
 static void arm(GHCLI_Request * r) {
-  const uint64_t at = r->total_at < r->retry_at ? r->total_at : r->retry_at;
+  uint64_t at = r->total_at < r->retry_at ? r->total_at : r->retry_at;
+  if (r->tunnel != NULL && r->tunnel->alarm_at < at) {
+    at = r->tunnel->alarm_at;
+  }
   if (gcu_loop_op_is_pending(&r->timer)) {
     if (at < r->timer_at) {
       r->timer_at = at; // on_timer() sets it again
@@ -1292,6 +1543,11 @@ static void on_timer(GCU_Loop_Op * op, void * user) {
       ghcli_request_fail(r, GHCLI_ERR_IO, GHCLI_CAUSE_TIMEOUT, "request_ms");
     } else if (now >= r->retry_at) {
       attempt(r, GNIO_POOL_ANY);
+    } else if (r->tunnel != NULL && now >= r->tunnel->alarm_at) {
+      r->tunnel->alarm_at = GHCLI_NO_DEADLINE;
+      if (heard(r)) {
+        r->tunnel->use.alarm(r->user);
+      }
     }
   }
   r->resetting = 0;
@@ -1582,8 +1838,8 @@ static void fill(GHCLI_Request * r, const GHCLI_RequestOptions * o, Block * b) {
   r->decode = decode;
   count += (own ? 1 : 0) + (decode ? 1 : 0);
   GHCLI_EngineField * fields = (GHCLI_EngineField *)(void *)b->base;
-  // And two that say who asks: see start_on().
-  b->at += (count + 2) * sizeof *fields;
+  // And two that say who asks, and what asks for a tunnel: see start_on().
+  b->at += (count + 2 + (r->tunnel ? GHCLI_TUNNEL_FIELDS_MAX : 0)) * sizeof *fields;
   for (size_t i = 0; i < o->field_count; i++) {
     const GHCLI_Field * f = &o->fields[i];
     const char * name = put(b, f->name, f->name_len);
@@ -1677,8 +1933,8 @@ static GHCLI_Result prepare(GHCLI_Request * r, const GHCLI_RequestOptions * o) {
   return tunnel || !ghcli_engine_request_is_good(q) ? GHCLI_ERR_INVALID : GHCLI_OK;
 }
 
-GHCLI_Result ghcli_request_create(GHCLI_Client * client,
-    const GHCLI_RequestOptions * options, GHCLI_Request ** out_request) {
+static GHCLI_Result create(GHCLI_Client * client, const GHCLI_RequestOptions * options,
+    const GHCLI_TunnelUse * use, GHCLI_Request ** out_request) {
   if (client == NULL || out_request == NULL || !options_are_whole(options)) {
     return GHCLI_ERR_INVALID;
   }
@@ -1725,11 +1981,38 @@ GHCLI_Result ghcli_request_create(GHCLI_Client * client,
   }
   gcu_loop_op_init(&r->post, on_post, r);
   gcu_loop_op_init(&r->timer, on_timer, r);
-  const GHCLI_Result result = prepare(r, options);
+  GHCLI_Result result = GHCLI_OK;
+  if (use != NULL) {
+    Tunnel * t = gcu_allocator_calloc(client->alloc, 1, sizeof *t);
+    r->tunnel = t;
+    if (t == NULL) {
+      result = GHCLI_ERR_OOM;
+    } else {
+      t->use = *use;
+      t->alarm_at = GHCLI_NO_DEADLINE;
+      t->by_name.wake = t->by_address.wake = wake;
+      t->by_name.user = t->by_address.user = r;
+      gcu_loop_op_init(&t->wake, on_wake, r);
+    }
+  }
+  if (result == GHCLI_OK) {
+    result = prepare(r, options);
+  }
   if (result != GHCLI_OK) {
     unref(r);
     return result;
   }
   *out_request = r;
   return GHCLI_OK;
+}
+
+GHCLI_Result ghcli_request_create(GHCLI_Client * client,
+    const GHCLI_RequestOptions * options, GHCLI_Request ** out_request) {
+  return create(client, options, NULL, out_request);
+}
+
+GHCLI_Result ghcli_request_create_tunnel(GHCLI_Client * client,
+    const GHCLI_RequestOptions * options, const GHCLI_TunnelUse * use,
+    GHCLI_Request ** out_request) {
+  return create(client, options, use, out_request);
 }

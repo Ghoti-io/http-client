@@ -71,6 +71,7 @@ extern "C" {
 #define GHCLI_DEFAULT_MAX_DECODED_RATIO 100u
 #define GHCLI_DEFAULT_MAX_STREAM_BUFFERED_BYTES ((uint64_t)256 << 10)
 #define GHCLI_DEFAULT_MAX_MEMORY_BYTES ((uint64_t)256 << 20)
+#define GHCLI_DEFAULT_MAX_WEBSOCKETS_PER_KEY 30u
 #define GHCLI_DEFAULT_POOL_WAIT_MS 10000u
 #define GHCLI_DEFAULT_CONNECT_MS 30000u
 #define GHCLI_DEFAULT_HANDSHAKE_MS 10000u
@@ -143,6 +144,13 @@ typedef struct GHCLI_Limits {
    * Memory for all of the client: connections, heads, content waiting to be read.
    */
   uint64_t max_memory_bytes;
+  /**
+   * WebSockets over HTTP/1.1 at once, on one event loop, to one place, each of which has a
+   * connection to itself. They are not counted among
+   * ::GHCLI_Limits.max_connections_per_key, but are among
+   * ::GHCLI_Limits.max_connections.
+   */
+  uint64_t max_websockets_per_key;
 } GHCLI_Limits;
 
 /**

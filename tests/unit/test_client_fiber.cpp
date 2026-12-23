@@ -16,6 +16,7 @@
 #include <string>
 
 #include "page_server.h"
+#include "ws_side.h"
 
 #if GCU_FIBER_SUPPORTED && GCU_LOOP_SUPPORTED
 
@@ -193,6 +194,102 @@ TEST(ClientFiber, DestroyedInTheMiddleItIsCanceled) {
 }
 
 #endif
+
+TEST(ClientFiberWs, OpensReadsAndSendsInOrder) {
+  World w;
+  page::WsSite site(w.loop);
+  site.answer = [](const page::Asked & a) {
+    return page::switched(a, "Sec-WebSocket-Protocol: chat\r\n") + page::text("hello");
+  };
+  w.run([&] {
+    page::WsUrl u(site.url());
+    GHCLI_WsOptions o;
+    ghcli_ws_options_default(&o);
+    o.url = u.u;
+    const char * protocols[] = {"chat"};
+    o.subprotocols = protocols;
+    o.subprotocol_count = 1;
+    o.max_message_bytes = 1 << 24;
+    GHCLI_FiberWebSocket * ws = nullptr;
+    ASSERT_EQ(ghcli_fiber_ws_start(w.client, w.loop.gcu, &w.scheduler, &o, &ws), GHCLI_OK);
+    const char * protocol = nullptr;
+    ASSERT_EQ(ghcli_fiber_ws_opened(ws, &protocol), GHCLI_OK);
+    EXPECT_STREQ(protocol, "chat");
+    const std::string much(3000000, 'm');
+    EXPECT_EQ(ghcli_fiber_ws_send(ws, 1, much.data(), much.size(), 1), GHCLI_OK);
+    EXPECT_EQ(ghcli_fiber_ws_send(ws, 0, "two", 3, 1), GHCLI_OK);
+    EXPECT_EQ(ghcli_fiber_ws_send(ws, 0, "\xff", 1, 1), GHCLI_ERR_INVALID);
+    const GHCLI_WsMessage * m = nullptr;
+    std::string got;
+    for (int i = 0; i < 3; i++) {
+      ASSERT_EQ(ghcli_fiber_ws_read(ws, &m), GHCLI_OK);
+      ASSERT_NE(m, nullptr);
+      got += m->len > 10 ? std::to_string(m->len)
+                         : std::string(reinterpret_cast<const char *>(m->data), m->len);
+      got += ";";
+    }
+    EXPECT_EQ(got, "hello;3000000;two;");
+    const GHCLI_WsEnd * end = nullptr;
+    EXPECT_EQ(ghcli_fiber_ws_close(ws, 999, nullptr, 0, &end), GHCLI_ERR_INVALID);
+    ASSERT_EQ(ghcli_fiber_ws_close(ws, 1000, "bye", 3, &end), GHCLI_OK);
+    EXPECT_EQ(end->result, GHCLI_OK);
+    EXPECT_EQ(end->code, 1000);
+    EXPECT_EQ(std::string(reinterpret_cast<const char *>(end->reason), end->reason_len), "bye");
+    ghcli_fiber_ws_destroy(ws);
+  });
+}
+
+TEST(ClientFiberWs, TheServersEndComesAfterWhatItSaid) {
+  World w;
+  page::WsSite site(w.loop);
+  site.answer = [](const page::Asked & a) {
+    return a.line.find("no") != std::string::npos
+        ? "HTTP/1.1 403 No\r\nContent-Length: 0\r\n\r\n"
+        : page::switched(a) + page::text("first") + page::text("last") +
+            page::closing(1001);
+  };
+  site.on_frame = [](page::Line & l, const page::Frame &) { l.peer->close(); };
+  w.run([&] {
+    page::WsUrl u(site.url()), no(site.url("/no"));
+    GHCLI_WsOptions o;
+    ghcli_ws_options_default(&o);
+    o.url = u.u;
+    GHCLI_FiberWebSocket * ws = nullptr;
+    ASSERT_EQ(ghcli_fiber_ws_start(w.client, w.loop.gcu, &w.scheduler, &o, &ws), GHCLI_OK);
+    const GHCLI_WsMessage * m = nullptr;
+    ASSERT_EQ(ghcli_fiber_ws_read(ws, &m), GHCLI_OK);
+    ASSERT_NE(m, nullptr);
+    EXPECT_EQ(m->len, 5u) << "[check: fiber-ws-order]";
+    EXPECT_EQ(ghcli_fiber_ws_read(ws, &m), GHCLI_OK);
+    ASSERT_NE(m, nullptr) << "[check: fiber-ws-reads-all]";
+    EXPECT_EQ(m->len, 4u);
+    EXPECT_EQ(ghcli_fiber_ws_read(ws, &m), GHCLI_OK);
+    EXPECT_EQ(m, nullptr);
+    EXPECT_EQ(ghcli_fiber_ws_send(ws, 0, "x", 1, 1), GHCLI_ERR_INVALID);
+    const GHCLI_WsEnd * end = nullptr;
+    ASSERT_EQ(ghcli_fiber_ws_close(ws, 0, nullptr, 0, &end), GHCLI_OK);
+    EXPECT_EQ(end->code, 1001);
+    ghcli_fiber_ws_destroy(ws);
+
+    o.url = no.u;
+    ASSERT_EQ(ghcli_fiber_ws_start(w.client, w.loop.gcu, &w.scheduler, &o, &ws), GHCLI_OK);
+    EXPECT_EQ(ghcli_fiber_ws_opened(ws, nullptr), GHCLI_ERR_REFUSED);
+    ASSERT_EQ(ghcli_fiber_ws_close(ws, 0, nullptr, 0, &end), GHCLI_OK);
+    EXPECT_EQ(end->status, 403);
+    ghcli_fiber_ws_destroy(ws);
+
+    // One that is not open yet, and one that is not waited for.
+    o.url = u.u;
+    ASSERT_EQ(ghcli_fiber_ws_start(w.client, w.loop.gcu, &w.scheduler, &o, &ws), GHCLI_OK);
+    ASSERT_EQ(ghcli_fiber_ws_close(ws, 0, nullptr, 0, &end), GHCLI_OK);
+    EXPECT_EQ(end->cause, GHCLI_CAUSE_CANCELED);
+    ghcli_fiber_ws_destroy(ws);
+    ASSERT_EQ(ghcli_fiber_ws_start(w.client, w.loop.gcu, &w.scheduler, &o, &ws), GHCLI_OK);
+    ghcli_fiber_ws_destroy(ws);
+    ghcli_fiber_ws_destroy(nullptr);
+    EXPECT_EQ(ghcli_fiber_ws_start(w.client, w.loop.gcu, nullptr, &o, &ws), GHCLI_ERR_INVALID);
+  });
+}
 
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);

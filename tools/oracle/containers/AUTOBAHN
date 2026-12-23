@@ -1,0 +1,3 @@
+# The WebSocket conformance suite (tools/oracle/autobahn.py), pinned: <name> <image> <what it
+# is>, separated by tabs. It is its publisher's image, so the pin is its digest.
+autobahn	docker.io/crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074	autobahntestsuite 25.10.1: 517 cases of RFC 6455 and RFC 7692
