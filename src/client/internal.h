@@ -85,6 +85,10 @@ struct GHCLI_Client {
   GHCLI_RetryPolicy retry;
   GHCLI_RedirectPolicy redirect;
   GHCLI_Credentials * credentials;
+  GHCLI_Cache * cache;           ///< NULL for none.
+  /** What keeps its responses apart from those of others; 0 for nothing. */
+  uint64_t cache_partition;
+  struct GHCLI_Request * checks; ///< Those of the cache under way (cached.c); under `lock`.
   GHCLI_Cookies * cookies;       ///< NULL for none.
   GHCLI_Hsts * hsts;             ///< NULL for none.
   GHCLI_Url ** cleartext;        ///< Origins that secrets go to without TLS.
@@ -178,6 +182,9 @@ void ghcli_ws_run_out(GHCLI_WebSocket * ws);
 /** The first and the last of every way in from outside its callbacks, on its loop's thread.
  *  The request is not freed in between. */
 void ghcli_request_enter(GHCLI_Request * request);
+
+/** Cancel what the cache asks behind stale responses (cached.c). */
+void ghcli_cached_cancel_checks(GHCLI_Client * client);
 void ghcli_request_leave(GHCLI_Request * request);
 /** Whether it was not released: no callback of the application's begins when it was. */
 int ghcli_request_is_heard(const GHCLI_Request * request);

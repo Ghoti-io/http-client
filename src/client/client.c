@@ -24,6 +24,7 @@
  * The client: its settings, its budget and its dialer (client.h).
  */
 
+#include <ghoti.io/security/random.h>
 #include <ghoti.io/http-client/macros.h>
 
 #include <ghoti.io/http-client/client.h>
@@ -34,6 +35,7 @@
 
 #include <string.h>
 
+#include "../cache/object.h"
 #include "../auth/auth.h"
 #include "../decode/decode.h"
 #include "../proxy/proxy.h"
@@ -88,6 +90,8 @@ static int take_apart(GHCLI_Client * c) {
   c->cookies = NULL;
   ghcli_hsts_release(c->hsts);
   c->hsts = NULL;
+  ghcli_cache_release(c->cache);
+  c->cache = NULL;
   while (c->cleartext_count > 0) {
     ghcli_url_free(c->cleartext[--c->cleartext_count]);
   }
@@ -247,6 +251,7 @@ GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
   c->credentials = ghcli_credentials_ref(config->credentials);
   c->cookies = ghcli_cookies_ref(config->cookies);
   c->hsts = ghcli_hsts_ref(config->hsts);
+  c->cache = ghcli_cache_ref(config->cache);
   c->proxy = ghcli_proxy_chain_ref(config->proxy);
   c->choose_proxy = config->choose_proxy;
   c->choose_proxy_user = config->choose_proxy_user;
@@ -275,6 +280,16 @@ GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
     if (result == GHCLI_OK) {
       result = make_tls(c, config, why);
     }
+    if (result == GHCLI_OK && c->cache != NULL &&
+        (c->credentials != NULL || config->tls.identity_count > 0 ||
+            config->tls.choose_identity != NULL)) {
+      // What it is told may be for it alone.
+      if (gsec_random_bytes(&c->cache_partition, sizeof c->cache_partition, NULL) !=
+          GSEC_OK) {
+        result = GHCLI_ERR_IO;
+      }
+      c->cache_partition |= 1;
+    }
   }
   if (result != GHCLI_OK) {
     (void)take_apart(c);
@@ -288,6 +303,7 @@ GHCLI_Result ghcli_client_destroy(GHCLI_Client * client) {
   if (client == NULL) {
     return GHCLI_OK;
   }
+  ghcli_cached_cancel_checks(client); // which are nobody else's to cancel
   if (gcu_atomic_size_load(&client->request_count) != 0) {
     return GHCLI_ERR_REFUSED;
   }

@@ -32,6 +32,7 @@
 #include <ghoti.io/http-client/macros.h>
 
 #include <ghoti.io/http-client/allocator.h>
+#include <ghoti.io/http-client/cache.h>
 #include <ghoti.io/http-client/cookies.h>
 #include <ghoti.io/http-client/core.h>
 #include <ghoti.io/http-client/hsts.h>
@@ -96,6 +97,12 @@ typedef struct GHCLI_ClientConfig {
   GHCLI_Protocol protocol;
   /** Who asks, where servers want to know; NULL for nobody (auth.h). */
   GHCLI_Credentials * credentials;
+  /**
+   * Where responses are kept to be used again; NULL, the default, for none (cache.h). A
+   * private cache: share one only among clients whose users may see each other's responses.
+   * A client with credentials or a certificate of its own uses only what it stored itself.
+   */
+  GHCLI_Cache * cache;
   /** Where cookies are kept; NULL, the default, for none (cookies.h). */
   GHCLI_Cookies * cookies;
   /** Which hosts want TLS; NULL for a store of the client's own (hsts.h). */
@@ -147,7 +154,8 @@ GHCLI_API GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
  * on its loop, which has to run for it; or destroy the loops first, which does the
  * same. A connection or a lookup that is
  * being given up holds the client a little longer than its request, and one whose TLS
- * failed for up to two seconds, while the server is told why.
+ * failed for up to two seconds, while the server is told why. What the cache asks behind a
+ * stale response is canceled.
  *
  * @param client The client; NULL does nothing. No request is made with it from the
  *        first call on.

@@ -65,6 +65,7 @@ that first follows it.
 | RFC 6761 | what `localhost` means |
 | RFC 7541 | which fields HTTP/2 must not compress |
 | RFC 9110, 9112, 9113 | HTTP, HTTP/1.1 and HTTP/2 |
+| RFC 9111, 5861, 8246 | what may be stored and used again, when stale or not |
 | RFC 9530 | which fields are about the content (its digests) |
 | RFC 10008 | the method QUERY, and what a redirect does to it |
 | RFC 10095 | what may not be sent without TLS |
@@ -136,16 +137,23 @@ build.
 - WebSockets, `GHCLI_WebSocket`, over either version (*WebSockets*).
 - Cookies, `GHCLI_Cookies`, the list of public suffixes that they need, `GHCLI_Suffixes`, and
   the hosts that want TLS, `GHCLI_Hsts` (*Cookies* and *Hosts that want TLS*).
+- A private cache, `GHCLI_Cache`, in memory or in a store of the application's (*The cache*).
 - Unit tests of all of the above; fuzz harnesses for the URL reader,
   `tests/fuzz/fuzz_url.cpp`, the two engines, `fuzz_h1_client.cpp` and `fuzz_h2_client.cpp`,
   the decoding of content, `fuzz_decode.cpp`, challenges with the answers to them,
-  `fuzz_challenge.cpp`, what comes from outside about proxies, `fuzz_proxy.cpp`, cookies and
+  `fuzz_challenge.cpp`, what comes from outside about proxies, `fuzz_proxy.cpp`, the rules of the
+  cache and what its store gives back, `fuzz_cache.cpp`, cookies and
   hosts that want TLS, `fuzz_cookie.cpp`, and lists of public suffixes, `fuzz_suffixes.cpp`;
   and the gates `make test` runs.
 - `make check-cookies` runs the cookie cases of the web platform tests, and those of the Public
   Suffix List, against a jar (`tools/oracle/cookies.mjs`). It is not part of `make test`,
   because it needs Node.js and cases that `tools/specs/fetch.sh` fetches. A case that the jar
   answers otherwise is listed with its reason in `cookies-known-differences.tsv`.
+- `make check-cache` runs the client's cache under the tests of http-tests/cache-tests, as
+  those of a private cache, through a small server that sends on what it is asked
+  (`tools/oracle/cache_proxy.cpp`). It needs Node.js and the tests, which
+  `tools/specs/fetch.sh` fetches. A required test that fails for a reason is listed with it in
+  `cache-known-differences.tsv`.
 - `make check-interop` runs the client against nginx, Apache httpd, Go's `net/http`,
   nghttpd, Caddy, httpbin, the test servers of OpenSSL and GnuTLS, and
   `http-server`'s echo example, and compares the redirects it follows with curl's. All but the last are in one image, built by
@@ -744,6 +752,46 @@ oldest goes first. There is no list built in; `ghcli_hsts_add()` and loading do 
 
 Both stores are saved and loaded through a callback, as text whose first line has its version. Text
 that is not as it was written is refused whole, with the number of the line.
+
+## The cache
+
+A client has no cache unless it is given one, `GHCLI_Cache`, which several clients may share. It
+is a private cache in the sense of RFC 9111: it keeps what is marked `private`, and takes no
+notice of `s-maxage` or `proxy-revalidate`. `src/cache/rules.c` holds what the texts say, as
+functions of fields and times; `src/cache/store.c` the store in memory; `src/client/cached.c` what
+a request does with them.
+
+**What is stored** is a response to GET that came whole, with its content as it came, still coded,
+so that each request has it decoded under its own limits. 206 is not stored. Nothing is stored for
+a request with `no-store`, and nothing that could never be used or asked about.
+
+**What is used.** A fresh one is told to the request without anything being sent, and
+`GHCLI_End.cache` says so. A stale one is asked about with `If-None-Match` and
+`If-Modified-Since`; a 304 about it makes it new, and a 304 about another asks for all of it. It
+is used stale where the request says `max-stale`, while the server is asked behind it where the
+response says `stale-while-revalidate`, and in place of an error (500, 502, 503, 504, or no
+answer) where `stale-if-error` or its freshness allows. `only-if-cached` without one that serves
+ends with a 504 made here.
+
+**What is left alone.** A request with content, with credentials of its own, with conditions or a
+range that the caller wrote, and a tunnel, neither use the cache nor fill it.
+
+**Whose it is.** A response that was asked for with `Authorization` is used for that value of it
+only, and one asked for without for requests without. A client with credentials or certificates
+of its own uses only what it stored itself, since what it is told may depend on who it is.
+`Vary` is compared with the fields as they were sent, `Host` and the jar's `Cookie` included.
+
+**What does not count twice.** The fields of a stored response are told as they were, but its
+cookies, its `Strict-Transport-Security` and its challenges are not acted on again.
+
+**Changes.** A successful request with an unsafe method removes what is stored for its URL, and
+for a `Location` or `Content-Location` of the same origin (section 4.4). Removing is not a
+promise against other caches, or against a response that is on its way.
+
+**The store.** In memory, the least recently used goes first, and what is removed is overwritten.
+A store of the application's is a table of functions that may answer later, on the loop of the
+request; what it is given holds what servers sent to the user, in the clear. What it gives back is
+read as anything from outside is. Trailers are not stored.
 
 ## Where a request may go
 

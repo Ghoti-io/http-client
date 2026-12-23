@@ -81,6 +81,8 @@ GHCLI_RetryHow ghcli_retry_decide(
 
 /** Whether IANA's registry says that a method is idempotent. */
 int ghcli_method_is_idempotent(const char * method, size_t len);
+/** Whether it says that a method is safe. */
+int ghcli_method_is_safe(const char * method, size_t len);
 
 /** The delay before the @p nth retry of a policy, from 1; @p random is any number. */
 uint64_t ghcli_retry_delay(

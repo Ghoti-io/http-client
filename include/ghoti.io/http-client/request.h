@@ -146,6 +146,16 @@ typedef struct GHCLI_Head {
   int decoded;
 } GHCLI_Head;
 
+/** @brief What a client's cache had to do with a response (cache.h). */
+typedef enum GHCLI_CacheOutcome {
+  GHCLI_CACHE_UNUSED = 0, ///< Nothing: there is none, or it stood aside.
+  GHCLI_CACHE_MISS,       ///< The server sent it.
+  GHCLI_CACHE_HIT,        ///< It was stored and fresh.
+  GHCLI_CACHE_STALE,      ///< It was stored and no longer fresh.
+  GHCLI_CACHE_VALIDATED,  ///< It was stored, and the server said that it still holds.
+  GHCLI_CACHE_UNAVAILABLE ///< `only-if-cached` and nothing stored: the 504 was made here.
+} GHCLI_CacheOutcome;
+
 // ---- How it ends -------------------------------------------------------------------
 
 /** @brief Why a request ended without a whole response. A 4xx or a 5xx is a
@@ -260,6 +270,8 @@ typedef struct GHCLI_End {
   GNIO_DialReport dial;
   GHCLI_TlsReport tls; ///< Of the connection. All zero without TLS.
   GHCLI_ProxyReport proxy; ///< Of the proxies (proxy.h).
+  GHCLI_CacheOutcome cache; ///< Of the last place it went to.
+  uint64_t age; ///< For a stored response, how old it was, in seconds.
 } GHCLI_End;
 
 // ---- The callbacks -----------------------------------------------------------------

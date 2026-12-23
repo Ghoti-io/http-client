@@ -394,10 +394,10 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-harden check-specs
-.PHONY: libver-gen cookie-jar check-cookies interop-ask interop-build check-interop check-autobahn check-autobahn-full
+.PHONY: libver-gen cookie-jar check-cookies cache-proxy check-cache interop-ask interop-build check-interop check-autobahn check-autobahn-full
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
-.PHONY: fuzz fuzz-clean fuzz-url fuzz-run-url
+.PHONY: fuzz fuzz-clean
 .PHONY: fuzz-replay check-fuzz-ub check-fuzz-ub-run check-alloc-sweep check-defects check-defects-selftest test-tsan
 
 watch: ## Watch sources and rebuild
@@ -532,6 +532,20 @@ cookie-jar: $(COOKIE_JAR) ## Build the program the cookie cases run
 check-cookies: $(COOKIE_JAR) ## Run the cookie jar against the web platform's cases
 	LD_LIBRARY_PATH="$(TEST_LD_PATH)" \
 		tools/oracle/cookies.sh $(COOKIE_JAR) "$${GHCLI_SPECS_FROM:-.specs}/cookies"
+
+# The client's cache under the tests of http-tests/cache-tests (tools/oracle/cache.sh), which
+# tools/specs/fetch.sh fetches. It needs Node.js, GoogleTest and only this machine's network.
+CACHE_PROXY := $(APP_DIR)/oracle/cache_proxy$(EXE_EXTENSION)
+
+$(CACHE_PROXY): tools/oracle/cache_proxy.cpp tests/page_server.h $(APP_DIR)/$(STATIC_TARGET) $(FLAGS_STAMP) | $(APP_DIR)/$(TARGET) $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS) $(TESTFLAGS)
+
+cache-proxy: $(CACHE_PROXY) ## Build the program the cache tests run against
+
+check-cache: $(CACHE_PROXY) ## Run the client's cache under the public cache tests
+	LD_LIBRARY_PATH="$(TEST_LD_PATH)" \
+		tools/oracle/cache.sh $(CACHE_PROXY) "$${GHCLI_SPECS_FROM:-.specs}/cache/cache-tests.tar.gz"
 
 check-specs: ## Check the cited texts (.specs, or a copy) against tools/specs/SHA256SUMS
 	@from="$${GHCLI_SPECS_FROM:-.specs}"; \
@@ -1043,9 +1057,10 @@ fuzz-run-$2: $$(FUZZ_APP_DIR)/$1
 		-max_total_time=$$(FUZZ_TIME) -print_final_stats=1 -artifact_prefix=$$(FUZZ_DIR)/artifacts/$2- $$(FUZZ_ARGS)
 endef
 
-$(eval $(call fuzz-rule,fuzz_url,url))
+FUZZ_NAMES := $(patsubst tests/fuzz/fuzz_%.cpp,%,$(sort $(wildcard tests/fuzz/fuzz_*.cpp)))
+$(foreach name,$(FUZZ_NAMES),$(eval $(call fuzz-rule,fuzz_$(name),$(name))))
 
-fuzz: fuzz-run-url ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
+fuzz: $(addprefix fuzz-run-,$(FUZZ_NAMES)) ## Build and run every fuzzer for $(FUZZ_TIME) seconds each
 
 # One harness with an overflow in it, built with the flags the fuzzers use, has
 # to exit nonzero, and the same without it to exit 0: a gate that fails for

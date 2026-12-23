@@ -301,3 +301,16 @@ int ghcli_budget_retry(GHCLI_RetryBudget * b, uint64_t now_ms) {
   b->retries[at]++;
   return 1;
 }
+
+// Those with a "yes" for safe in IANA's Hypertext Transfer Protocol (HTTP) Method Registry,
+// in its order, as of December 2026.
+int ghcli_method_is_safe(const char * method, size_t len) {
+  static const char * const safe[] = {
+      "GET", "HEAD", "OPTIONS", "PRI", "PROPFIND", "QUERY", "REPORT", "SEARCH", "TRACE"};
+  for (size_t i = 0; i < sizeof safe / sizeof *safe; i++) {
+    if (len == strlen(safe[i]) && memcmp(method, safe[i], len) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}

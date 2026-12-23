@@ -5,10 +5,6 @@ Make HTTP requests from a C program, on an event loop.
 It speaks HTTP/1.1, HTTP/2 and WebSocket, with or without TLS. It is written in C17, works from
 C++, and is part of the [Ghoti.io suite](https://github.com/Ghoti-io/suite).
 
-## What's planned
-
-- A cache.
-
 It is built on [HTTP](https://github.com/Ghoti-io/http),
 [Net](https://github.com/Ghoti-io/net) and
 [TLS](https://github.com/Ghoti-io/tls).
@@ -47,6 +43,8 @@ The library has not had its first release, so all of this can still change.
   without one a cookie goes back only to the host that set it.
 - Hosts that ask for TLS get it from then on (HSTS), and jars and known hosts can be saved
   and loaded, in [`hsts.h`](include/ghoti.io/http-client/hsts.h).
+- A private cache (RFC 9111), once you give a client one, in memory or in a store of your
+  own, in [`cache.h`](include/ghoti.io/http-client/cache.h).
 - A small response in one call: `ghcli_fetch()` in
   [`fetch.h`](include/ghoti.io/http-client/fetch.h).
 - The same from a fiber, with calls that wait, in

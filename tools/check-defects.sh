@@ -1573,10 +1573,10 @@ plant client-body-place-lost src/client/request.c testClient \
 plant client-content-consumed-itself src/client/request.c testClient \
   'Client.AServerIsMadeToWaitForContentNobodyConsumes @ content-bounded' \
     '    r->handler.on_content(r->user, r, data, len);
-  } else {' \
+  } else if' \
     '    r->handler.on_content(r->user, r, data, len);
     (void)ghcli_engine_consume(&r->stream, ghcli_now_ms(), len);
-  } else {'
+  } else if'
 
 # The end of the connection overtakes octets that wait for room.
 plant client-eof-overtakes-held src/client/link.c testClient \
@@ -1803,9 +1803,9 @@ plant retry-policy-any-method src/client/retry.c testRetry \
 plant retry-never src/client/request.c testClient_pool \
   'ClientRetry.AGetWhoseKeptConnectionWasClosedIsSentOnANewOne @ stale-get' \
     '    } else if (how == GHCLI_RETRY_STOP) {
-      finish(' \
+      if (' \
     '    } else if (how != GHCLI_RETRY_COUNT) {
-      finish('
+      if ('
 
 # The word of the application that it is to be sent once is not kept.
 plant retry-once-ignored src/client/request.c testClient_pool \
@@ -2858,19 +2858,15 @@ plant redirect-secrets-everywhere src/client/request.c testClient_redirect \
 
 plant redirect-secrets-restored src/client/request.c testClient_redirect \
   'ClientRedirect.CredentialsStayWhereTheyWereGivenAndDoNotComeBack @ redirect-secrets-back' \
-    '  uint32_t redirects;
-' \
-    '  uint32_t redirects;
-  GHCLI_EngineField kept[8];
-  size_t kept_count;
-' \
     '  q->field_count = ghcli_redirect_keep_fields(' \
-    '  if (r->redirects == 0) {
-    r->kept_count = q->field_count < 8 ? q->field_count : 8;
-    memcpy(r->kept, q->fields, r->kept_count * sizeof *r->kept);
+    '  static GHCLI_EngineField kept[8];
+  static size_t kept_count;
+  if (r->redirects == 0) {
+    kept_count = q->field_count < 8 ? q->field_count : 8;
+    memcpy(kept, q->fields, kept_count * sizeof *kept);
   } else if (r->route.anonymous) {
-    memcpy((void *)(uintptr_t)q->fields, r->kept, r->kept_count * sizeof *r->kept);
-    q->field_count = r->kept_count;
+    memcpy((void *)(uintptr_t)q->fields, kept, kept_count * sizeof *kept);
+    q->field_count = kept_count;
     r->redirects++;
     memset(&r->so_far, 0, sizeof r->so_far);
     again(r, GHCLI_RETRY_AGAIN);
@@ -3743,6 +3739,486 @@ plant hsts-without-tls-in-the-clear src/client/request.c testClient_state \
     return 0;' \
     '  if (c->tls == NULL) {
     return 1;'
+
+# The cache.
+plant cache-control-lines src/cache/rules.c testCache_rules \
+  'CacheRules.DirectivesAreReadInAnyCaseAndOverAllLines @ cache-control-lines' \
+    'm->at = at + 1;' \
+    'm->at = at + 100;'
+
+plant cache-control-quoted src/cache/rules.c testCache_rules \
+  'CacheRules.WhatIsInQuotesIsNoDirective @ cache-control-quoted' \
+    '(quoted || rest->at[i] != '\'','\'')' \
+    '(rest->at[i] != '\'','\'')'
+
+plant cache-control-escaped src/cache/rules.c testCache_rules \
+  'CacheRules.WhatIsInQuotesIsNoDirective @ cache-control-escaped' \
+    'i + 1 < rest->len) {
+      i++;' \
+    'i + 1 < rest->len) {
+      i += 0;'
+
+plant cache-seconds-max src/cache/rules.c testCache_rules \
+  'CacheRules.AnAgeIsANumberOfSecondsOrNothing @ cache-seconds-max' \
+    '? GHCLI_CACHE_SECONDS_MAX : n;' \
+    '? GHCLI_CACHE_SECONDS_MAX + 1 : n;'
+
+plant cache-age-bad src/cache/rules.c testCache_rules \
+  'CacheRules.AnAgeIsANumberOfSecondsOrNothing @ cache-age-bad' \
+    'out->max_age = number ? n : 0;' \
+    'out->max_age = number ? n : 1;'
+
+plant cache-control-first src/cache/rules.c testCache_rules \
+  'CacheRules.AnAgeIsANumberOfSecondsOrNothing @ cache-control-first' \
+    'if (bit == 0 || (out->has & bit) != 0) {' \
+    'if (bit == 0) {'
+
+plant cache-max-stale-bad src/cache/rules.c testCache_rules \
+  'CacheRules.MaxStaleWithoutANumberIsAnyAge @ cache-max-stale-bad' \
+    'good && argument.at == NULL ?' \
+    'good ?'
+
+plant cache-pragma src/cache/rules.c testCache_rules \
+  'CacheRules.PragmaCountsInARequestWithoutCacheControl @ cache-pragma' \
+    '? GHCLI_CACHE_NO_CACHE : 0u;' \
+    '? 0u : 0u;'
+
+plant cache-max-age-first src/cache/rules.c testCache_rules \
+  'CacheRules.MaxAgeComesBeforeExpires @ cache-max-age-first' \
+    'if ((says->has & GHCLI_CACHE_MAX_AGE) != 0) {
+    out->lifetime' \
+    'if ((says->has & GHCLI_CACHE_MAX_AGE) != 0 && !first_of(fields, "Expires", &t)) {
+    out->lifetime'
+
+plant cache-expires-date src/cache/rules.c testCache_rules \
+  'CacheRules.ExpiresCountsFromTheServersDate @ cache-expires-date' \
+    'within(at - date, GHCLI_CACHE_SECONDS_MAX) : 0;' \
+    'within(at - got_at, GHCLI_CACHE_SECONDS_MAX) : 0;'
+
+plant cache-expires-bad src/cache/rules.c testCache_rules \
+  'CacheRules.ExpiresCountsFromTheServersDate @ cache-expires-bad' \
+    '} else if (first_of(fields, "Expires", &t)) {' \
+    '} else if (first_of(fields, "Expires", &t) && read_date(t, got_at, &at)) {'
+
+plant cache-guess src/cache/rules.c testCache_rules \
+  'CacheRules.AGuessIsATenthOfTheTimeSinceItChangedAndADayAtMost @ cache-guess' \
+    '(date - at) / 10' \
+    '(date - at) / 9'
+
+plant cache-guess-max src/cache/rules.c testCache_rules \
+  'CacheRules.AGuessIsATenthOfTheTimeSinceItChangedAndADayAtMost @ cache-guess-max' \
+    '#define GUESS_MAX_S INT64_C(86400)' \
+    '#define GUESS_MAX_S INT64_C(864000)'
+
+plant cache-guess-status src/cache/rules.c testCache_rules \
+  'CacheRules.AGuessIsATenthOfTheTimeSinceItChangedAndADayAtMost @ cache-guess-status' \
+    '} else if (is_heuristic(status) ||' \
+    '} else if (status > 0 ||'
+
+plant cache-age-delay src/cache/rules.c testCache_rules \
+  'CacheRules.AnAgeCountsTheWayHereAndTheServersClock @ cache-age-delay' \
+    'age += within(got_at - asked_at,' \
+    'age += within(asked_at - asked_at,'
+
+plant cache-age-apparent src/cache/rules.c testCache_rules \
+  'CacheRules.AnAgeCountsTheWayHereAndTheServersClock @ cache-age-apparent' \
+    'age > apparent ? age : apparent,' \
+    'age > apparent ? age : age,'
+
+plant cache-age-ignored src/cache/rules.c testCache_rules \
+  'CacheRules.AnAgeCountsTheWayHereAndTheServersClock @ cache-age-ignored' \
+    'if (!next_of(&m, &t) || !read_seconds(t, &age)) {
+    age = 0;
+  }' \
+    'while (next_of(&m, &t) && !read_seconds(t, &age)) {
+  }'
+
+plant cache-clock-back src/cache/rules.c testCache_rules \
+  'CacheRules.AClockThatWasSetBackMakesItOld @ cache-clock-back' \
+    'return now_s < life->at ?' \
+    'return now_s < 0 ?'
+
+plant cache-no-store src/cache/rules.c testCache_rules \
+  'CacheRules.NoStoreOfEitherSideKeepsItOut @ cache-no-store' \
+    '} else if ((says->has & GHCLI_CACHE_NO_STORE) != 0) {' \
+    '} else if ((says->has & GHCLI_CACHE_NO_STORE) != 0 && status < 0) {'
+
+plant cache-asked-no-store src/cache/rules.c testCache_rules \
+  'CacheRules.NoStoreOfEitherSideKeepsItOut @ cache-asked-no-store' \
+    '(asked->has & GHCLI_CACHE_NO_STORE) != 0) {' \
+    '((asked->has & GHCLI_CACHE_NO_STORE) != 0 && status < 0)) {'
+
+plant cache-must-understand src/cache/rules.c testCache_rules \
+  'CacheRules.MustUnderstandCountsBeforeNoStore @ cache-must-understand' \
+    'if ((says->has & GHCLI_CACHE_MUST_UNDERSTAND) != 0) {' \
+    'if ((says->has & GHCLI_CACHE_MUST_UNDERSTAND) != 0 && status < 0) {'
+
+plant cache-not-understood src/cache/rules.c testCache_rules \
+  'CacheRules.MustUnderstandCountsBeforeNoStore @ cache-not-understood' \
+    'if (!is_understood(status)) {' \
+    'if (!is_understood(status) && (says->has & GHCLI_CACHE_NO_STORE) != 0) {'
+
+plant cache-store-status src/cache/rules.c testCache_rules \
+  'CacheRules.WhatSaysNothingIsKeptOnlyWithACodeThatAllowsIt @ cache-store-status' \
+    'allows) == 0 && !is_heuristic(status) &&' \
+    'allows) == 0 && status == 0 &&'
+
+plant cache-part src/cache/rules.c testCache_rules \
+  'CacheRules.PartsAndWhatIsOfNoUseAreNotKept @ cache-part' \
+    'status == 206 ||' \
+    'status == 207 ||'
+
+plant cache-no-use src/cache/rules.c testCache_rules \
+  'CacheRules.PartsAndWhatIsOfNoUseAreNotKept @ cache-no-use' \
+    '(life->lifetime > life->age ||' \
+    '(life->lifetime >= 0 ||'
+
+plant cache-vary-star src/cache/rules.c testCache_rules \
+  'CacheRules.PartsAndWhatIsOfNoUseAreNotKept @ cache-vary-star' \
+    'return !ghcli_cache_varies_always(fields) &&' \
+    'return (!ghcli_cache_varies_always(fields) || status > 0) &&'
+
+plant cache-fresh-end src/cache/rules.c testCache_rules \
+  'CacheRules.ItIsFreshUntilItsAgeIsItsLifetime @ cache-fresh-end' \
+    'if (left > 0 && left >= asked->min_fresh) {' \
+    'if (left >= 0 && left >= asked->min_fresh) {'
+
+plant cache-no-cache src/cache/rules.c testCache_rules \
+  'CacheRules.NoCacheOfEitherSideAsksTheServer @ cache-no-cache' \
+    '((asked->has | says->has) & GHCLI_CACHE_NO_CACHE)' \
+    '(asked->has & GHCLI_CACHE_NO_CACHE)'
+
+plant cache-asked-max-age src/cache/rules.c testCache_rules \
+  'CacheRules.ARequestCanWantAYoungerOne @ cache-asked-max-age' \
+    'age <= asked->max_age ||' \
+    'age <= asked->max_age + 1 ||'
+
+plant cache-min-fresh src/cache/rules.c testCache_rules \
+  'CacheRules.ARequestCanWantAYoungerOne @ cache-min-fresh' \
+    'left >= asked->min_fresh) {' \
+    'left >= asked->min_fresh - 1) {'
+
+plant cache-max-stale src/cache/rules.c testCache_rules \
+  'CacheRules.ARequestCanTakeAStaleOne @ cache-max-stale' \
+    '-left <= asked->max_stale)' \
+    '-left <= asked->max_stale + 1)'
+
+plant cache-must-revalidate src/cache/rules.c testCache_rules \
+  'CacheRules.ARequestCanTakeAStaleOne @ cache-must-revalidate' \
+    'if (left > 0 || (says->has & GHCLI_CACHE_MUST_REVALIDATE) != 0 ||' \
+    'if (left > 0 ||'
+
+plant cache-immutable src/cache/rules.c testCache_rules \
+  'CacheRules.AnImmutableOneIsNotAskedAboutWhileItIsFresh @ cache-immutable' \
+    '(says->has & GHCLI_CACHE_IMMUTABLE) != 0' \
+    '((says->has & GHCLI_CACHE_IMMUTABLE) != 0 && age < 0)'
+
+plant cache-behind-end src/cache/rules.c testCache_rules \
+  'CacheRules.OneCanBeUsedWhileTheServerIsAsked @ cache-behind-end' \
+    '-left <= says->while_revalidate' \
+    '-left <= says->while_revalidate + 1'
+
+plant cache-behind-asked src/cache/rules.c testCache_rules \
+  'CacheRules.OneCanBeUsedWhileTheServerIsAsked @ cache-behind-asked' \
+    '(asked->has & GHCLI_CACHE_MAX_AGE) == 0 && -left <= says->while_revalidate' \
+    '-left <= says->while_revalidate'
+
+plant cache-error-unsaid src/cache/rules.c testCache_rules \
+  'CacheRules.AnErrorIsCoveredWhereEitherSideSaysSo @ cache-error-unsaid' \
+    '(stale <= 0 ||' \
+    '(stale <= 10 ||'
+
+plant cache-error-end src/cache/rules.c testCache_rules \
+  'CacheRules.AnErrorIsCoveredWhereEitherSideSaysSo @ cache-error-end' \
+    'stale <= says->if_error));' \
+    'stale <= says->if_error + 1));'
+
+plant cache-error-must src/cache/rules.c testCache_rules \
+  'CacheRules.AnErrorIsCoveredWhereEitherSideSaysSo @ cache-error-must' \
+    '(GHCLI_CACHE_NO_CACHE | GHCLI_CACHE_MUST_REVALIDATE)' \
+    '(GHCLI_CACHE_NO_CACHE)'
+
+plant cache-error-forced src/cache/rules.c testCache_rules \
+  'CacheRules.AnErrorIsCoveredWhereEitherSideSaysSo @ cache-error-forced' \
+    'return (asked->has & GHCLI_CACHE_NO_CACHE) == 0 &&' \
+    'return (asked->has & GHCLI_CACHE_NO_STORE) == 0 &&'
+
+plant cache-304-tag src/cache/rules.c testCache_rules \
+  'CacheRules.A304IsAboutTheOneWithItsTag @ cache-304-tag' \
+    '&& is_same(tag_of(now), tag_of(then));' \
+    '&& tag_of(now).len > 0;'
+
+plant cache-304-date src/cache/rules.c testCache_rules \
+  'CacheRules.A304IsAboutTheOneWithItsTag @ cache-304-date' \
+    'return is_same(now, then);' \
+    'return is_same(now, now);'
+
+plant cache-head-length src/cache/rules.c testCache_rules \
+  'CacheRules.AHeadIsAboutTheOneThatIsTheSame @ cache-head-length' \
+    '"Last-Modified", "Content-Length"}' \
+    '"Last-Modified", "Content-Type"}'
+
+plant cache-hop-fields src/cache/rules.c testCache_rules \
+  'CacheRules.TheConnectionsFieldsAreNotKept @ cache-hop-fields' \
+    'return !is_one_of(name, never) && !is_named_in(fields, "Connection", name);' \
+    'return !is_one_of(name, never) && (fields != NULL || name.len > 0);'
+
+plant cache-freshen src/cache/rules.c testCache_rules \
+  'CacheRules.NewerFieldsTakeThePlaceOfAllOfTheirName @ cache-freshen' \
+    'if (!is_updated(name) || !is_kept(fields, name) ||' \
+    'if (!is_kept(fields, name) ||'
+
+plant cache-vary-spread src/cache/rules.c testCache_rules \
+  'CacheRules.RequestsMatchInWhatVaryNames @ cache-vary-spread' \
+    'while (next_of(&in_b, &u) && u.len == 0) {' \
+    'while (next_of(&in_b, &u) && u.len == 100) {'
+
+plant cache-vary-empty src/cache/rules.c testCache_rules \
+  'CacheRules.RequestsMatchInWhatVaryNames @ cache-vary-empty' \
+    '(ghttp_headers_find(b, name, 0) == GHTTP_HEADERS_NPOS)) {' \
+    '(ghttp_headers_find(a, name, 0) == GHTTP_HEADERS_NPOS)) {'
+
+plant cache-hit src/client/cached.c testClient_cache \
+  'ClientCache.AFreshResponseIsNotAskedForAgain @ cache-hit' \
+    'replay(r, use == GHCLI_CACHE_USE_FRESH ? GHCLI_CACHE_HIT : GHCLI_CACHE_STALE);' \
+    'replay(r, GHCLI_CACHE_STALE);'
+
+plant cache-head src/client/cached.c testClient_cache \
+  'ClientCache.AFreshResponseIsNotAskedForAgain @ cache-head' \
+    'return c->content_len > 0 && !is_method(c->r, "HEAD");' \
+    'return c->content_len > 0;'
+
+plant cache-key src/cache/object.c testClient_cache \
+  'ClientCache.AFreshResponseIsNotAskedForAgain @ cache-key' \
+    'gsec_sha256_update(&hash, target, target_len);' \
+    'gsec_sha256_update(&hash, target, target_len > 2 ? 2 : target_len);'
+
+plant cache-validated src/client/cached.c testClient_cache \
+  'ClientCache.WhatIsStaleIsAskedAbout @ cache-validated' \
+    'replay(r, GHCLI_CACHE_VALIDATED);' \
+    'replay(r, GHCLI_CACHE_HIT);'
+
+plant cache-other-304 src/client/cached.c testClient_cache \
+  'ClientCache.AnUnchangedTagWithoutAValueStoredIsAskedForWhole @ cache-other-304' \
+    'if (!ghcli_cache_confirms(c->old.fields, head->fields)) {' \
+    'if (!ghcli_cache_confirms(c->old.fields, head->fields) && head->status == 200) {'
+
+plant cache-vary src/client/cached.c testClient_cache \
+  'ClientCache.VaryAndAuthorizationKeepThemApart @ cache-vary' \
+    'ghcli_cache_matches(record.fields, record.asked, c->sent)) {' \
+    'record.status > 0) {'
+
+plant cache-authorization src/client/cached.c testClient_cache \
+  'ClientCache.VaryAndAuthorizationKeepThemApart @ cache-authorization' \
+    'is_same(record.asked, c->sent, AUTHORIZATION) &&
+        ' \
+    ''
+
+plant cache-nobody src/client/cached.c testClient_cache \
+  'ClientCache.VaryAndAuthorizationKeepThemApart @ cache-nobody' \
+    'return a == NULL || b == NULL ? a == b : strcmp(a, b) == 0;' \
+    'return a == NULL || b == NULL ? 1 : strcmp(a, b) == 0;'
+
+plant cache-invalidate src/client/cached.c testClient_cache \
+  'ClientCache.AChangeForgetsWhatWasKept @ cache-invalidate' \
+    '    invalidate(r, head);' \
+    '    (void)invalidate;'
+
+plant cache-only-if-cached src/client/cached.c testClient_cache \
+  'ClientCache.OnlyIfCachedDoesNotAsk @ cache-only-if-cached' \
+    'const int only = (c->asked.has & GHCLI_CACHE_ONLY_IF_CACHED) != 0;' \
+    'const int only = 0;'
+
+plant cache-if-error src/client/cached.c testClient_cache \
+  'ClientCache.AStaleOneStandsInForAnError @ cache-if-error' \
+    'ghcli_cache_is_error(head->status) && !r->check_only &&' \
+    'ghcli_cache_is_error(head->status) && r->check_only &&'
+
+plant cache-behind src/client/cached.c testClient_cache \
+  'ClientCache.AStaleOneIsUsedWhileTheServerIsAsked @ cache-behind' \
+    '        start_check(r);' \
+    '        (void)start_check;'
+
+plant cache-redirect src/client/request.c testClient_cache \
+  'ClientCache.ARedirectThatIsKeptIsFollowedWithoutAsking @ cache-redirect' \
+    '  if (!ghcli_cached_writing(r)) {
+    (void)ghcli_engine_cancel(&r->stream, ghcli_now_ms());
+  }' \
+    '  (void)ghcli_engine_cancel(&r->stream, ghcli_now_ms());'
+
+plant cache-large src/client/cached.c testClient_cache \
+  'ClientCache.ALargeOneComesBackInPiecesAsItIsTaken @ cache-large' \
+    'c->at += len;' \
+    'c->at = c->content_len;'
+
+plant cache-window src/client/cached.c testClient_cache \
+  'ClientCache.ALargeOneComesBackInPiecesAsItIsTaken @ cache-window' \
+    'if (c->unread >= most) {' \
+    'if (c->unread >= most * 100) {'
+
+plant cache-resume src/client/request.c testClient_cache \
+  'ClientCache.ALargeOneComesBackInPiecesAsItIsTaken @ cache-resume' \
+    'const int taken = ghcli_cached_consume(r, len);
+    ghcli_cached_step(r);' \
+    'const int taken = ghcli_cached_consume(r, len);'
+
+plant cache-cut src/client/request.c testClient_cache \
+  'ClientCache.ADownloadThatIsNotFinishedIsNotKept @ cache-cut' \
+    '  if (end->result == GHCLI_OK && r->why_cause == GHCLI_CAUSE_NONE &&
+      r->plan == GHCLI_RETRY_STOP) {' \
+    '  if (r->plan == GHCLI_RETRY_STOP) {'
+
+plant cache-store-whole src/cache/store.c testCache_store \
+  'CacheStore.WhatIsCommittedIsFoundNewestFirstAndReadInPieces @ cache-store-whole' \
+    'Entry * const first = m->buckets[hash & (BUCKETS - 1)];' \
+    'Entry * const first = m->buckets[hash & (BUCKETS - 1)] != NULL
+      ? m->buckets[hash & (BUCKETS - 1)] : m->writing;'
+
+plant cache-store-order src/cache/store.c testCache_store \
+  'CacheStore.WhatIsCommittedIsFoundNewestFirstAndReadInPieces @ cache-store-order' \
+    '    e->next = *bucket;
+    *bucket = e;
+' \
+    '    e->next = NULL;
+    while (*bucket != NULL) {
+      bucket = &(*bucket)->next;
+    }
+    *bucket = e;
+'
+
+plant cache-store-most src/cache/store.c testCache_store \
+  'CacheStore.WhatIsCommittedIsFoundNewestFirstAndReadInPieces @ cache-store-most' \
+    'e != NULL && count < most;' \
+    'e != NULL && count < most + 1;'
+
+plant cache-store-read src/cache/store.c testCache_store \
+  'CacheStore.WhatIsCommittedIsFoundNewestFirstAndReadInPieces @ cache-store-read' \
+    'if (p != NULL && most > 0) {' \
+    'if (p == e->first && p != NULL && most > 0) {'
+
+plant cache-store-used src/cache/store.c testCache_store \
+  'CacheStore.TheLeastRecentlyUsedGoesWhenThereIsNoRoom @ cache-store-used' \
+    '    take_from_all(m, e);
+    push_newest(m, e);
+    const Piece' \
+    '    const Piece'
+
+plant cache-store-bound src/cache/store.c testCache_store \
+  'CacheStore.TheLeastRecentlyUsedGoesWhenThereIsNoRoom @ cache-store-bound' \
+    '  while (m->max_bytes - m->bytes < more && m->oldest != NULL) {
+    take_out(m, m->oldest, gone);
+  }
+  return m->max_bytes - m->bytes >= more;' \
+    '  while (m->max_bytes - m->bytes < more / 4 && m->oldest != NULL) {
+    take_out(m, m->oldest, gone);
+  }
+  return 1;'
+
+plant cache-store-entry src/cache/store.c testCache_store \
+  'CacheStore.ALargerOneThanMayBeIsNotKept @ cache-store-entry' \
+    'more <= m->max_entry - e->bytes &&' \
+    'more <= m->max_entry * 2 &&'
+
+plant cache-store-dropped src/cache/store.c testCache_store \
+  'CacheStore.ALargerOneThanMayBeIsNotKept @ cache-store-dropped' \
+    '  end_write(m, e);
+  m->bytes -= e->bytes;
+  (void)GCU_MUTEX_UNLOCK' \
+    '  end_write(m, e);
+  (void)GCU_MUTEX_UNLOCK'
+
+plant cache-store-late src/cache/store.c testCache_store \
+  'CacheStore.WhatIsRemovedOrClearedIsNotFoundEvenIfItWasBeingWritten @ cache-store-late' \
+    'e->dead = e->dead || is_key(e, hash, key, key_len);' \
+    'e->dead = e->dead || 0;'
+
+plant cache-store-cleared src/cache/store.c testCache_store \
+  'CacheStore.WhatIsRemovedOrClearedIsNotFoundEvenIfItWasBeingWritten @ cache-store-cleared' \
+    'e->dead = 1;' \
+    'e->dead = 0;'
+
+plant cache-store-instead src/cache/store.c testCache_store \
+  'CacheStore.ANewerOneTakesTheOldOnesPlaceAndWhatIsSaidCanChange @ cache-store-instead' \
+    'instead_of == 0 ? NULL :' \
+    'instead_of != 0 ? NULL :'
+
+plant cache-store-update src/cache/store.c testCache_store \
+  'CacheStore.ANewerOneTakesTheOldOnesPlaceAndWhatIsSaidCanChange @ cache-store-update' \
+    '        old = e->about;
+        old_len = e->about_len;
+        e->about = copy;
+        e->about_len = about_len;
+' \
+    ''
+
+plant cache-store-update-large src/cache/store.c testCache_store \
+  'CacheStore.ANewerOneTakesTheOldOnesPlaceAndWhatIsSaidCanChange @ cache-store-update-large' \
+    'if (copy == NULL || about_len > m->max_entry - rest) {' \
+    'if (copy == NULL) {'
+
+plant cache-record-sensitive src/cache/object.c testCache_store \
+  'CacheRecord.ComesBackAsItWasWritten @ cache-record-sensitive' \
+    'added == GHTTP_OK && sensitive &&' \
+    'added == GHTTP_OK && sensitive > 1 &&'
+
+plant cache-record-asked src/cache/object.c testCache_store \
+  'CacheRecord.ComesBackAsItWasWritten @ cache-record-asked' \
+    'put_fields(o, r->asked);' \
+    'put_fields(o, NULL);'
+
+plant cache-record-short src/cache/object.c testCache_store \
+  'CacheRecord.WhatIsNotAsItWasWrittenIsRefused @ cache-record-short' \
+    'if (result == GHCLI_OK && (in.bad || in.left != 0)) {' \
+    'if (result == GHCLI_OK && in.left != 0) {'
+
+plant cache-record-more src/cache/object.c testCache_store \
+  'CacheRecord.WhatIsNotAsItWasWrittenIsRefused @ cache-record-more' \
+    'if (result == GHCLI_OK && (in.bad || in.left != 0)) {' \
+    'if (result == GHCLI_OK && in.bad) {'
+
+plant cache-record-version src/cache/object.c testCache_store \
+  'CacheRecord.WhatIsNotAsItWasWrittenIsRefused @ cache-record-version' \
+    'if (take_number(&in, 1) != VERSION) {' \
+    'if (take_number(&in, 1) > VERSION + 1) {'
+
+plant cache-record-status src/cache/object.c testCache_store \
+  'CacheRecord.WhatIsNotAsItWasWrittenIsRefused @ cache-record-status' \
+    'out->status < 200 ||' \
+    'out->status < 100 ||'
+
+plant cache-coded src/cache/rules.c testClient_cache \
+  'ClientCache.AStoredResponseIsDecodedEachTime @ cache-coded' \
+    '"proxy-authentication-info", "proxy-authorization", NULL}' \
+    '"proxy-authentication-info", "proxy-authorization", "content-encoding", NULL}'
+
+plant cache-head-freshens src/client/cached.c testClient_cache \
+  'ClientCache.AHeadFreshensOrRemovesWhatIsStored @ cache-head-freshens' \
+    '        (void)freshen(c, head);
+' \
+    '        (void)c;
+'
+
+plant cache-head-removes src/client/cached.c testClient_cache \
+  'ClientCache.AHeadFreshensOrRemovesWhatIsStored @ cache-head-removes' \
+    '      } else {
+        store_of(c)->remove(store_of(c)->user, c->key.data, sizeof c->key.data);
+      }' \
+    '      }'
+
+plant cache-behind-freed src/client/cached.c testClient_cache \
+  'ClientCache.AClientIsDestroyedWhileTheServerIsAskedBehind @ cache-behind-freed' \
+    '    (void)ghcli_request_cancel(r);
+  }
+  (void)GCU_MUTEX_UNLOCK(client->lock);' \
+    '    (void)r;
+  }
+  (void)GCU_MUTEX_UNLOCK(client->lock);'
+
+plant cache-take-back src/client/cached.c testClient_cache \
+  'ClientCache.AStoreMayAnswerLaterAndIsTakenBackFrom @ cache-take-back' \
+    '    store_of(c)->take_back(store_of(c)->user, &c->ask);
+' \
+    ''
 
 run_queued
 

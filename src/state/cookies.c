@@ -32,6 +32,7 @@
 
 #include <ghoti.io/http-client/macros.h>
 
+#include "../client/retry.h"
 #include "state.h"
 
 #include "../client/link.h"
@@ -321,6 +322,11 @@ static int is_below_or_same(Span name, Span domain) {
       (name.len == domain.len || name.at[name.len - domain.len - 1] == '.');
 }
 
+// A request without a method is a GET.
+static int is_safe(const char * method) {
+  return method == NULL || ghcli_method_is_safe(method, strlen(method));
+}
+
 // Section 5.1.4.
 static int path_matches(Span request, Span cookie) {
   return request.len >= cookie.len && memcmp(request.at, cookie.at, cookie.len) == 0 &&
@@ -336,19 +342,6 @@ static int is_secure(const GHCLI_Cookies * jar, const GHCLI_Url * u) {
 static int is_same_site(
     const GHCLI_Cookies * jar, const GHCLI_Url * u, const GHCLI_CookieUse * use) {
   return use->site == NULL || ghcli_suffixes_same_site(jar->config.suffixes, use->site, u);
-}
-
-// Those with a "yes" for safe in IANA's Hypertext Transfer Protocol (HTTP) Method Registry,
-// in its order, as of December 2026.
-static int is_safe(const char * method) {
-  static const char * const safe[] = {
-      "GET", "HEAD", "OPTIONS", "PRI", "PROPFIND", "QUERY", "REPORT", "SEARCH", "TRACE"};
-  for (size_t i = 0; method != NULL && i < sizeof safe / sizeof *safe; i++) {
-    if (strcmp(method, safe[i]) == 0) {
-      return 1;
-    }
-  }
-  return method == NULL;
 }
 
 // ---- Reading a field --------------------------------------------------------------------------

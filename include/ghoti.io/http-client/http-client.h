@@ -31,6 +31,7 @@
 
 #include <ghoti.io/http-client/allocator.h>
 #include <ghoti.io/http-client/auth.h>
+#include <ghoti.io/http-client/cache.h>
 #include <ghoti.io/http-client/client.h>
 #include <ghoti.io/http-client/cookies.h>
 #include <ghoti.io/http-client/core.h>

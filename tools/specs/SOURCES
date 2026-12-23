@@ -71,3 +71,7 @@ cookies/wpt/size/name-and-value.html	https://raw.githubusercontent.com/web-platf
 cookies/wpt/value/value-ctl.html	https://raw.githubusercontent.com/web-platform-tests/wpt/f136a4bfc616cad5d32e824965208b39841a0034/cookies/value/value-ctl.html
 cookies/wpt/value/value-overwrite.https.window.js	https://raw.githubusercontent.com/web-platform-tests/wpt/f136a4bfc616cad5d32e824965208b39841a0034/cookies/value/value-overwrite.https.window.js
 cookies/wpt/value/value.html	https://raw.githubusercontent.com/web-platform-tests/wpt/f136a4bfc616cad5d32e824965208b39841a0034/cookies/value/value.html
+rfc/rfc5861.txt	https://www.rfc-editor.org/rfc/rfc5861.txt
+rfc/rfc8246.txt	https://www.rfc-editor.org/rfc/rfc8246.txt
+rfc/rfc9111.txt	https://www.rfc-editor.org/rfc/rfc9111.txt
+cache/cache-tests.tar.gz	https://codeload.github.com/http-tests/cache-tests/tar.gz/9cb211325a46d6708a1531b13537b625d8f58f30
