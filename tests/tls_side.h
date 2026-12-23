@@ -73,11 +73,12 @@ struct TlsSide {
   GNIO_TlsSettings settings;
   GNIO_TlsRef * trust = nullptr;
   GNIO_TlsEndpoint * endpoint = nullptr;
-  const char * alpn[1] = {"http/1.1"};
+  std::vector<const char *> alpn;
 
   explicit TlsSide(const std::string & name,
-      const std::function<void(GTLS_ContextConfig &)> & change = nullptr) :
-      pair(name) {
+      const std::function<void(GTLS_ContextConfig &)> & change = nullptr,
+      const std::vector<const char *> & protocols = {"http/1.1"}) :
+      pair(name), alpn(protocols) {
     gtls_context_config_default(&config);
     config.versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
     config.chain = pair.chain;
@@ -89,8 +90,8 @@ struct TlsSide {
     }
     gnio_tls_settings_default(&settings);
     settings.config = &config;
-    settings.alpn = alpn;
-    settings.alpn_count = 1;
+    settings.alpn = alpn.empty() ? nullptr : alpn.data();
+    settings.alpn_count = alpn.size();
     if (config.client_auth != GTLS_CLIENT_AUTH_NONE || config.post_handshake_auth) {
       EXPECT_EQ(gnio_tls_ref_create(nullptr, root(), nullptr, nullptr, &trust), GNIO_OK);
       settings.trust = trust;

@@ -827,6 +827,38 @@ plant fuzz-h1-twice src/engine/h1.c fuzz-replay \
       (void)ghcli_engine_report_content(h->stream, data, 1);
     }'
 
+# ---- What the fuzz harness of the HTTP/2 engine checks ------------------------
+
+plant fuzz-h2-content-astray src/engine/h2.c fuzz-replay \
+  'the reports are in order' \
+    '  while (x != NULL && (x->ask != NULL || x->id != id)) {' \
+    '  while (x != NULL && (x->ask != NULL || id == 0)) {'
+
+plant fuzz-h2-cut-is-whole src/engine/h2.c fuzz-replay \
+  'a whole response is whole' \
+    '  if (ev->end_stream) {
+    complete(e, x);
+  }
+}
+
+// The server ended' \
+    '  if (ev->end_stream || ev->data_len == 20) {
+    complete(e, x);
+  }
+}
+
+// The server ended'
+
+plant fuzz-h2-answered-is-refused src/engine/h2.c fuzz-replay \
+  'what was answered was acted on' \
+    '  return x->answered                                  ? GHCLI_PROCESSED_YES' \
+    '  return x->head_done                                 ? GHCLI_PROCESSED_YES'
+
+plant fuzz-h2-no-deadline src/engine/h2.c fuzz-replay \
+  'a wait has a deadline' \
+    '    return later(x->sent_ms, e->timeouts.response_head_ms);' \
+    '    return GHCLI_NO_DEADLINE;'
+
 # ---- What the engines share ------------------------------------------------------
 
 plant engine-target-unchecked src/engine/engine.c testEngine \
@@ -988,27 +1020,27 @@ plant engine-trace-content src/engine/engine.c testEngine \
     '  if (trace && q->content != GHCLI_ENGINE_CONTENT_NONE) {' \
     '  if (trace && q->content == GHCLI_ENGINE_CONTENT_LENGTH) {'
 
-plant h1-host-last src/engine/h1.c testH1 \
+plant h1-host-last src/engine/message.c testH1 \
   'H1Request.HostIsFirstAndTheCallersFieldsAreKept @ h1-host-first' \
     '  if (r == GHTTP_OK) {
-    r = add_field(a, fields, "Host", 4, q->authority, q->authority_len);
+    const GHCLI_EngineField host = {"Host", 4, q->authority, q->authority_len, 0};
+    r = ghcli_engine_add_field(a, fields, &host);
   }
   for (size_t i = 0; r == GHTTP_OK && i < q->field_count; i++) {
-    const GHCLI_EngineField * f = &q->fields[i];
-    r = add_field(a, fields, f->name, f->name_len, f->value, f->value_len);
+    r = ghcli_engine_add_field(a, fields, &q->fields[i]);
   }' \
     '  for (size_t i = 0; r == GHTTP_OK && i < q->field_count; i++) {
-    const GHCLI_EngineField * f = &q->fields[i];
-    r = add_field(a, fields, f->name, f->name_len, f->value, f->value_len);
+    r = ghcli_engine_add_field(a, fields, &q->fields[i]);
   }
   if (r == GHTTP_OK) {
-    r = add_field(a, fields, "Host", 4, q->authority, q->authority_len);
+    const GHCLI_EngineField host = {"Host", 4, q->authority, q->authority_len, 0};
+    r = ghcli_engine_add_field(a, fields, &host);
   }'
 
-plant h1-length-zero-unsaid src/engine/h1.c testH1 \
+plant h1-length-zero-unsaid src/engine/message.c testH1 \
   'H1Request.AMethodThatExpectsContentSaysThatThereIsNone @ h1-length-zero' \
-    '      method_is(q, "PUT") || method_is(q, "PATCH")) {' \
-    '      method_is(q, "PUT")) {'
+    '      ghcli_engine_method_is(q, "PUT") || ghcli_engine_method_is(q, "PATCH")) {' \
+    '      ghcli_engine_method_is(q, "PUT")) {'
 
 plant h1-trailers-lost src/engine/h1.c testH1 \
   'H1Request.ContentOfNoKnownLengthIsWrittenInChunks @ h1-trailers-sent' \
@@ -1236,11 +1268,286 @@ plant h1-memory-no-end src/engine/h1.c testH1 \
     '      h->answered |= most > 0;
       shut(h, GHCLI_ENGINE_ABORT);'
 
-plant h1-method-leaks src/engine/h1.c testH1 \
+plant h1-method-leaks src/engine/message.c testH1 \
   'H1Memory.EveryAllocationMayFail @ h1-memory-leak' \
     '  const GHTTP_Result r = set(q, copy);
   gcu_allocator_free(a, copy);' \
     '  const GHTTP_Result r = set(q, copy);'
+
+# ---- The HTTP/2 engine, and which version -----------------------------------------
+
+plant h2-end-not-with-the-head src/engine/h2.c testH2 \
+  'H2Request.IsWrittenWithoutTheFieldsOfAConnection @ h2-request' \
+    'x->https ? "https" : "http", all, &id)' \
+    'x->https ? "https" : "http", 0, &id)'
+
+plant h2-secret-unmarked src/engine/message.c testH2 \
+  'H2Request.ASecretFieldStaysOutOfTheCompression @ h2-secret' \
+    'if (r == GHTTP_OK && f->sensitive) {' \
+    'if (r == GHTTP_OK && !f->sensitive) {'
+
+plant h2-expect-not-held src/engine/h2.c testH2 \
+  'H2Request.ContentWaitsForTheHundred @ h2-expect-held' \
+    '  x->held = q->expect_continue;
+' \
+    '  x->held = 0;
+'
+
+plant h2-expect-forever src/engine/h2.c testH2 \
+  'H2Request.ContentWaitsForTheHundred @ h2-expect-timed' \
+    '      release(e, x); // RFC 9110 section 10.1.1: not for ever.' \
+    '      x->held_ms = e->now_ms;'
+
+plant h2-early-answer-is-a-failure src/engine/h2.c testH2 \
+  'H2Request.AnAnswerThatRefusesTheContentStopsIt @ h2-early-answer' \
+    '  const GHCLI_EngineEnd how = {.processed = GHCLI_PROCESSED_YES};
+' \
+    '  const GHCLI_EngineEnd how = {.processed = GHCLI_PROCESSED_YES,
+      .result = x->over ? GHCLI_OK : GHCLI_ERR_IO,
+      .cause = x->over ? GHCLI_CAUSE_NONE : GHCLI_CAUSE_CUT};
+'
+
+# The credit of a stream goes back before its content is read.
+plant h2-window-not-held src/engine/h2.c testH2 \
+  'H2Streams.OneThatIsNotReadHoldsUpNoOther @ h2-window-held' \
+    'ghttp_h2_conn_consume_connection(h->conn, ev->stream_id, ev->data_len);' \
+    'ghttp_h2_conn_consume(h->conn, ev->stream_id, ev->data_len);'
+
+# The credit of the connection is kept for content that nobody reads.
+plant h2-unread-stalls-all src/engine/h2.c testH2 \
+  'H2Streams.OneThatIsNotReadHoldsUpNoOther @ h2-unread-stalls-none' \
+    '  l.connection_window = window > GHCLI_H2_CONNECTION_WINDOW' \
+    '  l.connection_window = window > 0' \
+    '        ghttp_h2_conn_consume_connection(h->conn, ev->stream_id, ev->data_len);' \
+    '        find(h, ev->stream_id) == h->first
+        ? GHTTP_OK
+        : ghttp_h2_conn_consume_connection(h->conn, ev->stream_id, ev->data_len);'
+
+plant h2-no-turns src/engine/h2.c testH2 \
+  'H2Streams.ContentTakesTurns @ h2-turns' \
+    '      unlink_it(h, x);
+      link_last(h, x);
+    }
+    x = h->first;' \
+    '    }
+    x = h->first;'
+
+plant h2-room-unbounded src/engine/h2.c testH2 \
+  'H2Streams.AsManyAsTheServerTakes @ h2-room' \
+    '  const size_t most = peer.max_concurrent_streams < GHCLI_H2_STREAMS_MAX
+' \
+    '  const size_t most = peer.max_concurrent_streams < 1
+'
+
+plant h2-window-untimed src/engine/h2.c testH2 \
+  'H2Streams.AWindowThatStaysShutEndsOnlyItsOwn @ h2-window-timed' \
+    '    *out_setting = "write_stall_ms";
+    return later(x->moved_ms' \
+    '    return GHCLI_NO_DEADLINE;
+    return later(x->moved_ms'
+
+plant h2-goaway-is-a-failure src/engine/h2.c testH2 \
+  'H2Unprocessed.AboveTheLastOfAGoaway @ h2-goaway-above' \
+    '    how.processed = GHCLI_PROCESSED_NO;' \
+    '    how.processed = ev->error_code == GHTTP_H2_HTTP_1_1_REQUIRED
+        ? GHCLI_PROCESSED_NO
+        : GHCLI_PROCESSED_MAYBE;'
+
+plant h2-goaway-ends-all src/engine/h2.c testH2 \
+  'H2Unprocessed.AboveTheLastOfAGoaway @ h2-goaway-below' \
+    '  for (Exchange * x = h->first; x != NULL;) {
+    if (x->ask == NULL) {' \
+    '  for (Exchange * x = h->first; x != NULL;) {
+    if (x->ask == NULL && x == NULL) {'
+
+plant h2-goaway-ignored src/engine/h2.c testH2 \
+  'H2Unprocessed.AboveTheLastOfAGoaway @ h2-goaway-room' \
+    '  h->going_away = 1;
+' \
+    '  h->going_away = 0;
+'
+
+plant h2-refused-is-unclear src/engine/h2.c testH2 \
+  'H2Unprocessed.WhenTheServerSaysSoInAReset @ h2-refused-stream' \
+    'ev->error_code == GHTTP_H2_REFUSED_STREAM ||' \
+    'ev->error_code == GHTTP_H2_NO_ERROR ||'
+
+plant h2-reset-is-refused src/engine/h2.c testH2 \
+  'H2Unprocessed.WhenTheServerSaysSoInAReset @ h2-reset-unclear' \
+    'ev->error_code == GHTTP_H2_REFUSED_STREAM ||' \
+    'ev->error_code != GHTTP_H2_NO_ERROR ||'
+
+plant h2-answered-is-refused src/engine/h2.c testH2 \
+  'H2Unprocessed.WhenTheServerSaysSoInAReset @ h2-refused-answered' \
+    '  } else if (!x->answered && (ev->type' \
+    '  } else if (x != NULL && (ev->type'
+
+plant h2-answered-is-unprocessed src/engine/h2.c testH2 \
+  'H2Unprocessed.NotWhatWasAnswered @ h2-answered-goaway' \
+    '  } else if (!x->answered && (ev->type == GHTTP_H2_EVENT_STREAM_UNPROCESSED ||' \
+    '  } else if ((x->answered == 0 || ev->type == GHTTP_H2_EVENT_STREAM_UNPROCESSED) &&
+      (ev->type == GHTTP_H2_EVENT_STREAM_UNPROCESSED ||'
+
+plant h2-content-on-another src/engine/h2.c testH2 \
+  'H2Streams.ContentTakesTurns @ h2-content-own' \
+    'ghttp_h2_conn_send_data(h->conn, x->id, from' \
+    'ghttp_h2_conn_send_data(h->conn, h->last->id, from'
+
+plant h2-interims-unlimited src/engine/h2.c testH2 \
+  'H2End.AFloodIsStopped @ h2-flood' \
+    '    if (++x->interims > e->limits.max_interim_responses) {' \
+    '    if (++x->interims == 0) {'
+
+plant h2-memory-untold src/engine/h2.c testH2 \
+  'H2Memory.EveryAllocationMayFail @ h2-memory-end' \
+    '      fail_http(e, r);
+      break;' \
+    '      if (r != GHTTP_ERR_OOM) {
+        fail_http(e, r);
+      }
+      break;'
+
+plant h2-read-untimed src/engine/h2.c testH2 \
+  'H2End.TheTimesOfAResponse @ h2-read-timed' \
+    '  return later(x->sent && x->sent_ms > x->read_ms ? x->sent_ms : x->read_ms,
+      e->timeouts.read_stall_ms);' \
+    '  return GHCLI_NO_DEADLINE;'
+
+plant h2-unwritten-is-unclear src/engine/h2.c testH2 \
+  'H2Unprocessed.WhenItWasNeverWritten @ h2-never-written' \
+    'h->given <= x->begun_at ? GHCLI_PROCESSED_NO' \
+    'h->given < x->begun_at ? GHCLI_PROCESSED_NO'
+
+plant h2-quiet-unasked src/engine/h2.c testH2 \
+  'H2Unprocessed.AConnectionLongQuietIsAskedFirst @ h2-asked-first' \
+    'e->now_ms - h->heard_ms >= GHCLI_H2_CHECK_AFTER_MS' \
+    'e->now_ms - h->heard_ms > GHCLI_H2_CHECK_AFTER_MS'
+
+plant h2-nobody-is-a-timeout src/engine/h2.c testH2 \
+  'H2Unprocessed.AConnectionLongQuietIsAskedFirst @ h2-nobody-there' \
+    '    if (h->checking) {
+      fail_all(' \
+    '    if (!h->checking) {
+      fail_all('
+
+plant h2-cancel-untold src/engine/h2.c testH2 \
+  'H2End.ACanceledRequestLeavesTheConnection @ h2-cancel-told' \
+    '  if (x->ask == NULL && !e->failed) {' \
+    '  if (x->ask != NULL && !e->failed) {'
+
+plant h2-head-untimed src/engine/h2.c testH2 \
+  'H2End.TheTimesOfAResponse @ h2-head-timed' \
+    '  if (!x->head_done) {
+    *out_setting = "response_head_ms";' \
+    '  if (!x->head_done && x->answered) {
+    *out_setting = "response_head_ms";'
+
+plant h2-content-uncapped src/engine/h2.c testH2 \
+  'H2End.ALimitEndsOneAndABrokenFrameAll @ h2-content-limit' \
+    '  l.max_body_bytes = e->limits.max_content_bytes;
+' \
+    ''
+
+plant h2-goaway-unsent src/engine/h2.c testH2 \
+  'H2End.ALimitEndsOneAndABrokenFrameAll @ h2-goaway-sent' \
+    '  fail_all(e, GHCLI_ENGINE_CLOSE, ghcli_engine_result(r),' \
+    '  ghttp_h2_conn_output_consume(
+      of(e)->conn, ghttp_h2_conn_output_size(of(e)->conn));
+  fail_all(e, GHCLI_ENGINE_CLOSE, ghcli_engine_result(r),'
+
+plant h2-content-leaks src/engine/h2.c testH2 \
+  'H2Memory.EveryAllocationMayFail @ h2-memory-leak' \
+    '  ghttp_buffer_destroy(x->content);
+' \
+    ''
+
+# A client that can speak both offers HTTP/2 only.
+plant version-first-wins src/client/tls.c testClient_h2 \
+  'ClientVersion.IsTheBestThatAServerTakes @ version-chosen' \
+    'n.alpn_count = protocol == GHCLI_PROTOCOL_ANY ? 2 : 1;' \
+    'n.alpn_count = 1;'
+
+plant h2-only-is-a-wish src/client/link.c testClient_h2 \
+  'ClientVersion.IsNoOtherThanARequestAsksFor @ h2-or-nothing' \
+    '  if (!two && l->protocol == GHCLI_PROTOCOL_HTTP2) {' \
+    '  if (!two && l->protocol == GHCLI_PROTOCOL_HTTP2 && len > 0) {'
+
+plant client-protocol-unread src/client/request.c testClient_h2 \
+  'ClientVersion.IsTheClientsWhereARequestDoesNotSay @ client-protocol' \
+    'options->protocol != GHCLI_PROTOCOL_ANY ? options->protocol : client->protocol;' \
+    'options->protocol;'
+
+plant key-without-the-protocol src/client/lane.c testClient_h2 \
+  'ClientVersion.WithoutTlsIsHttp2OnlyWhenToldSo @ key-protocol' \
+    '  Partition partition = {0, 0, (uint32_t)route->protocol};' \
+    '  Partition partition = {0, 0, 0};'
+
+plant old-version-unheard src/client/request.c testClient_h2 \
+  'ClientVersion.AServerThatWantsTheOldOneIsRemembered @ old-version-asked-for' \
+    '    if (old && r->protocol == GHCLI_PROTOCOL_ANY) {' \
+    '    if (old && r->protocol != GHCLI_PROTOCOL_ANY) {'
+
+# Only the next request knows of it.
+plant old-version-forgotten src/client/origins.c testClient_h2 \
+  'ClientVersion.AServerThatWantsTheOldOneIsRemembered @ old-remembered' \
+    '  const int old = is_there(c, u);
+' \
+    '  const int old = is_there(c, u);
+  GHCLI_OldOrigin * const first = c->old_origins;
+  c->old_origins = NULL;
+  c->old_origin_count = 0;
+' \
+    '  (void)GCU_MUTEX_UNLOCK(c->lock);
+  return old;' \
+    '  (void)GCU_MUTEX_UNLOCK(c->lock);
+  gcu_allocator_free(c->alloc, first);
+  return old;'
+
+plant h2-required-again src/client/request.c testClient_h2 \
+  'ClientVersion.AServerThatWantsTheOldOneIsRemembered @ h2-required-not-again' \
+    'end->result == GHCLI_OK || (old && r->protocol != GHCLI_PROTOCOL_ANY)' \
+    'end->result == GHCLI_OK'
+
+plant old-origin-any-port src/client/origins.c testClient_h2 \
+  'ClientVersion.RemembersSoManyServersAndForgetsTheOldest @ old-origin-port' \
+    'o->port != u->port || ' \
+    ''
+
+plant old-origins-uncapped src/client/origins.c testClient_h2 \
+  'ClientVersion.RemembersSoManyServersAndForgetsTheOldest @ old-origins-capped' \
+    '> GHCLI_OLD_ORIGINS_MAX) {' \
+    '> GHCLI_OLD_ORIGINS_MAX + 1) {'
+
+plant h2-not-held-back src/client/lane.c testClient_h2 \
+  'ClientH2.OneConnectionCarriesAllThatAreAskedAtOnce @ h2-shared' \
+    'target.hold_back_ms = route->protocol == GHCLI_PROTOCOL_HTTP1 ? 0 : HOLD_BACK_MS;' \
+    'target.hold_back_ms = 0;'
+
+plant h2-closed-at-once src/client/link.c testClient_h2 \
+  'ClientH2.OneConnectionCarriesAllThatAreAskedAtOnce @ h2-closed-in-order' \
+    '    (void)ghcli_engine_drain(l->engine, ghcli_now_ms());
+' \
+    '    (void)ghcli_engine_drain(l->engine, ghcli_now_ms());
+    close_now(l);
+'
+
+plant h2-refused-stays-refused src/client/retry.c testClient_h2 \
+  'ClientH2.WhatAServerDidNotTakeIsSentAgain @ h2-refused-again' \
+    '    if (f->cause == GHCLI_CAUSE_REFUSED) {' \
+    '    if (f->cause == GHCLI_CAUSE_REFUSED && f->idempotent) {'
+
+plant h2-head-limit-untold src/client/request.c testClient_h2 \
+  'ClientH2.AHeadTooLargeForTheServerSaysSo @ h2-head-limit-told' \
+    '            : begun == GHCLI_ERR_LIMIT       ? GHCLI_CAUSE_LIMIT
+' \
+    ''
+
+plant h2-renegotiation-ignored src/client/link.c testClient_h2 \
+  'ClientH2.ARenegotiationEndsTheConnection @ h2-renegotiation' \
+    '  if (l->protocol == GHCLI_PROTOCOL_HTTP2 && l->opened) {
+    fail(l, GHCLI_ERR_CORRUPT' \
+    '  if (l->protocol == GHCLI_PROTOCOL_HTTP2 && !l->opened) {
+    fail(l, GHCLI_ERR_CORRUPT'
 
 # ---- The client -------------------------------------------------------------------
 
@@ -1637,8 +1944,8 @@ plant client-tls-suites-ignored src/client/tls.c testClient_tls \
 # A certificate is shown to every origin.
 plant client-identity-everywhere src/client/tls.c testClient_tls \
   'ClientIdentity.IsShownToItsOriginAndToNoOther @ identity-elsewhere' \
-    '    if (fits(&t->endpoints[i], url)) {' \
-    '    if (fits(&t->endpoints[i], url) || url != NULL) {'
+    'which = fits(&t->endpoints[i * PROTOCOLS], url) ? i : 0;' \
+    'which = fits(&t->endpoints[i * PROTOCOLS], url) || url != NULL ? i : 0;'
 
 # A failure of TLS after the handshake is told as a cut response.
 plant client-tls-late-is-a-cut src/client/link.c testClient_tls \
@@ -1649,9 +1956,8 @@ plant client-tls-late-is-a-cut src/client/link.c testClient_tls \
 # A server cannot ask for a certificate after the handshake.
 plant client-identity-not-later src/client/tls.c testClient_tls \
   'ClientIdentity.MayBeAskedForAfterTheHandshake @ identity-later' \
-    '    c->post_handshake_auth = (s->versions & GTLS_VERSION_TLS13) != 0;
-' \
-    ''
+    'c->post_handshake_auth = protocol != GHCLI_PROTOCOL_HTTP2 &&' \
+    'c->post_handshake_auth = protocol > GHCLI_PROTOCOL_HTTP2 &&'
 
 # An identity is for every port of its host.
 plant client-identity-any-port src/client/tls.c testClient_tls \
@@ -1677,8 +1983,8 @@ plant client-identity-deep src/client/tls.c testClient_tls \
 # The application may choose an identity there is not.
 plant client-identity-past-the-last src/client/tls.c testClient_tls \
   'ClientIdentity.MayBeChosenByTheApplication @ identity-out-of-range' \
-    '    return chosen < t->count - 1 ? chosen + 1 : 0;' \
-    '    return chosen < t->count ? chosen + 1 : 0;'
+    '    which = chosen < identities - 1 ? chosen + 1 : 0;' \
+    '    which = chosen < identities ? chosen + 1 : 0;'
 
 # A fetch may take as long as the handshake.
 plant client-fetch-past-the-handshake src/client/tls.c testClient_tls \

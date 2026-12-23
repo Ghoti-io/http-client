@@ -1,7 +1,8 @@
 #!/bin/sh
 # Start nginx, Apache httpd and the Go server on 127.0.0.1, at the ports NGINX_PORT,
-# APACHE_PORT and GO_PORT, and a TLS server for each word of TLS_SERVERS, and stay until told
-# to stop. With --versions, print what each says it is instead.
+# APACHE_PORT and GO_PORT, and with HTTP/2 over TLS at NGINX_H2_PORT, APACHE_H2_PORT and
+# GO_H2_PORT; nghttpd over TLS at NGHTTPD_PORT and without at NGHTTPD_PLAIN_PORT; and a TLS
+# server for each word of TLS_SERVERS; and stay until told to stop. With --versions, print what each says it is instead.
 #
 # A word is PROGRAM/CERTIFICATE[+12][+asks]:PORT. PROGRAM is openssl or gnutls, CERTIFICATE a
 # name in /certs (tests/data/tls), +12 speaks TLS 1.2 only, and +asks requires a certificate of
@@ -10,6 +11,7 @@ set -eu
 if [ "${1:-}" = --versions ]; then
   printf 'nginx\t%s\n' "$(dpkg-query -W -f '${Version}' nginx)"
   printf 'apache2\t%s\n' "$(dpkg-query -W -f '${Version}' apache2)"
+  printf 'nghttp2-server\t%s\n' "$(dpkg-query -W -f '${Version}' nghttp2-server)"
   printf 'go\t%s\n' "$(goserver --version)"
   printf 'openssl\t%s\n' "$(dpkg-query -W -f '${Version}' openssl)"
   printf 'gnutls-bin\t%s\n' "$(dpkg-query -W -f '${Version}' gnutls-bin)"
@@ -18,6 +20,9 @@ fi
 W=/tmp/peers
 mkdir -p $W/files $W/cgi $W/nginx
 printf 'hello\n' > $W/files/small.txt
+openssl x509 -inform der -in /certs/server.der -out $W/server.pem
+openssl pkey -inform der -in /certs/server.pkcs8 -out $W/server.key
+chmod 755 $W && chmod 644 $W/server.key
 : > $W/files/empty.txt
 # 5 MiB that repeats at no power of two, as interop.py makes it too.
 awk 'BEGIN { for (i = 0; i < 5242880 / 8; i++) printf "%07d\n", i % 9999991 }' \
@@ -57,6 +62,17 @@ http {
     location /moved { return 302 /small.txt; }
     location /close.shtml { ssi on; ssi_types *; chunked_transfer_encoding off; }
   }
+  server {
+    listen 127.0.0.1:$NGINX_H2_PORT ssl;
+    http2 on;
+    http2_max_concurrent_streams 4;
+    ssl_certificate $W/server.pem;
+    ssl_certificate_key $W/server.key;
+    root $W/files;
+    client_max_body_size 1k;
+    location /nothing { return 204; }
+    location /few/ { alias $W/files/; keepalive_requests 7; }
+  }
 }
 NGINX
 cat > $W/apache.conf <<APACHE
@@ -69,6 +85,15 @@ LoadModule mpm_event_module /usr/lib/apache2/modules/mod_mpm_event.so
 LoadModule authz_core_module /usr/lib/apache2/modules/mod_authz_core.so
 LoadModule alias_module /usr/lib/apache2/modules/mod_alias.so
 LoadModule cgid_module /usr/lib/apache2/modules/mod_cgid.so
+LoadModule ssl_module /usr/lib/apache2/modules/mod_ssl.so
+LoadModule http2_module /usr/lib/apache2/modules/mod_http2.so
+Listen 127.0.0.1:$APACHE_H2_PORT
+<VirtualHost 127.0.0.1:$APACHE_H2_PORT>
+  Protocols h2 http/1.1
+  SSLEngine on
+  SSLCertificateFile $W/server.pem
+  SSLCertificateKeyFile $W/server.key
+</VirtualHost>
 ScriptSock $W/cgid.sock
 DocumentRoot $W/files
 ScriptAlias /cgi/ $W/cgi/
@@ -78,7 +103,9 @@ ScriptAlias /cgi/ $W/cgi/
 APACHE
 nginx -c $W/nginx.conf &
 apache2 -f $W/apache.conf -DFOREGROUND &
-goserver "$GO_PORT" &
+goserver "$GO_PORT" "$GO_H2_PORT" $W/server.pem $W/server.key &
+nghttpd -a 127.0.0.1 -d $W/files --echo-upload "$NGHTTPD_PORT" $W/server.key $W/server.pem &
+nghttpd -a 127.0.0.1 -d $W/files --echo-upload --no-tls "$NGHTTPD_PLAIN_PORT" &
 openssl x509 -inform der -in /certs/root.der -out $W/root.pem
 for one in $TLS_SERVERS; do
   port=${one##*:}

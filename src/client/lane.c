@@ -163,13 +163,18 @@ static GNIO_Result make(GHCLI_Client * c, GCU_Loop * loop, GHCLI_Lane ** out_lan
 typedef struct Partition {
   uint32_t ruled;
   uint32_t allow;
+  uint32_t protocol; // where TLS does not say
 } Partition;
+
+// How long requests wait for the first connection to a server that may speak HTTP/2, on
+// which they could all go, before each has one opened.
+#define HOLD_BACK_MS 300u
 
 GNIO_Result ghcli_lane_acquire(GHCLI_Client * client, GCU_Loop * loop,
     const GHCLI_Route * route, GNIO_PoolUse use, GNIO_PoolReadyFn fn, void * user,
     GNIO_PoolWait ** out_wait) {
   const GHCLI_Url * u = route->url;
-  Partition partition = {0, 0};
+  Partition partition = {0, 0, (uint32_t)route->protocol};
   if (route->rule != NULL) {
     partition.ruled = 1;
     partition.allow = route->rule->allow;
@@ -177,7 +182,7 @@ GNIO_Result ghcli_lane_acquire(GHCLI_Client * client, GCU_Loop * loop,
   GNIO_DialOptions o;
   memset(&o, 0, sizeof o);
   if (u->scheme == GHCLI_SCHEME_HTTPS) {
-    (void)ghcli_link_tls(client, u, &o);
+    (void)ghcli_link_tls(client, route, &o);
   }
   // `net` has an IPv6 literal in brackets, which the URL is kept without.
   char literal[64];
@@ -200,6 +205,7 @@ GNIO_Result ghcli_lane_acquire(GHCLI_Client * client, GCU_Loop * loop,
   }
   target.partition = &partition;
   target.partition_len = sizeof partition;
+  target.hold_back_ms = route->protocol == GHCLI_PROTOCOL_HTTP1 ? 0 : HOLD_BACK_MS;
 
   (void)GCU_MUTEX_LOCK(client->lock);
   GHCLI_Lane * lane = client->lanes;

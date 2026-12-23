@@ -1,8 +1,8 @@
 # HTTP Client: design
 
 **Status:** design. *What exists*, *Settings*, *URLs*, *Engines*,
-*HTTP/1.1*, *Requests* and *Where a request may go* describe the code. The rest
-describes what is planned, and none of it is implemented yet.
+and the sections from *HTTP/1.1* to *TLS* describe the code. *Scope* also names what is
+planned and not written yet: WebSocket, HTTP/3 and proxies.
 
 ## Purpose
 
@@ -111,16 +111,18 @@ build.
 - `GHCLI_Allocator`, cutil's `GCU_Allocator` under this library's name, and
   `ghcli_allocator_default`.
 - URLs, `GHCLI_Url` (*URLs*, below).
-- The interface of the protocol engines, internal (*Engines*, below), and the HTTP/1.1
-  engine (*HTTP/1.1*).
-- The client, `GHCLI_Client`, and requests over HTTP/1.1 (*Requests*, below),
+- The interface of the protocol engines, internal (*Engines*, below), and the engines of
+  HTTP/1.1 and HTTP/2, each in a section of its own.
+- The client, `GHCLI_Client`, and requests over either (*Requests* and *Which version*, below),
   in the clear or over TLS (*TLS*), on connections that are kept (*Connections*) and with
   retries (*Sending a request again*). `ghcli_fetch()` collects a small response, and
   `fiber.h` has calls that wait. `examples/get.c` uses it.
 - Unit tests of all of the above; fuzz harnesses for the URL reader,
-  `tests/fuzz/fuzz_url.cpp`, and the HTTP/1.1 engine, `tests/fuzz/fuzz_h1_client.cpp`; and the gates `make test` runs.
-- `make check-interop` runs the client against nginx, Apache httpd, Go's `net/http` and
-  `http-server`'s echo example. The first three are in one image, built by
+  `tests/fuzz/fuzz_url.cpp`, and the two engines, `tests/fuzz/fuzz_h1_client.cpp` and
+  `tests/fuzz/fuzz_h2_client.cpp`; and the gates `make test` runs.
+- `make check-interop` runs the client against nginx, Apache httpd, Go's `net/http`,
+  nghttpd, the test servers of OpenSSL and GnuTLS, and
+  `http-server`'s echo example. All but the last are in one image, built by
   `make interop-build` from pins in `tools/oracle/containers`. It is not part of
   `make test`, because it needs a container engine. It fails when the image is missing or
   is not as pinned, and after the servers are stopped it requires that a case of each
@@ -215,8 +217,8 @@ refused for a label that is not good Punycode.
 `src/engine/engine.h`, internal, is the interface of one connection's half of a
 protocol: octets in, octets out, the time, one next deadline, and the requests. An
 engine opens no socket and reads no clock, so all of it can be tested from memory.
-HTTP/1.1 is written (*HTTP/1.1*, below) and HTTP/2 is not. The tests of the common half
-use a protocol that follows a script.
+HTTP/1.1 and HTTP/2 each have one, below, and `message.c` has what both do with a message of
+`ghoti.io-http`. The tests of the common half use a protocol that follows a script.
 
 What both versions need is once, in `engine.c`:
 
@@ -289,6 +291,67 @@ comes within a second; if not, the connection is closed.
 
 `CONNECT` is refused here: a tunnel is not an exchange.
 
+## HTTP/2
+
+`src/engine/h2.c`: up to 100 requests at a time over one connection, or as many as the server
+takes if that is fewer, with the connection of `ghoti.io-http`. Requests are sent without
+waiting for the server's settings (RFC 9113 section 3.4), and server push is refused.
+
+**One unread response holds up no other.** The connection's credit goes back when octets
+arrive and a stream's when the application has read them, so what is held is bounded for each
+request by `max_stream_buffered_bytes`, which is announced as the window, and for all by the
+client's memory budget.
+
+**Requests with content take turns**, 16 KiB each. At most 64 KiB of one's content waits here,
+as in HTTP/1.1.
+
+**What the server did not act on is told as such**: a request that was never sent, one above
+the last stream of a GOAWAY, and one refused with `REFUSED_STREAM` (section 8.7). Those can be
+repeated whatever they are. Requests at or below the last stream of a GOAWAY go on, and
+nothing new begins on that connection.
+
+**The response ends the exchange**, as in HTTP/1.1. If the request's content is not all sent,
+the stream is reset. An answer before the content is sent follows the same rule as there.
+
+**A canceled request is reset**, and the connection goes on.
+
+**A connection on which nothing came for 15 seconds is asked** with a PING before a request is
+sent on it, and closed if no answer comes in 5. Until the answer nothing was sent, so whatever
+the request is, it can go elsewhere.
+
+**A field marked `sensitive` is never put into the compression's table**, here or by a proxy that
+passes it on (RFC 7541 section 7.1.3), so its value cannot be guessed from the size of other
+requests.
+
+**The times are those of HTTP/1.1**, for each request, and `write_stall_ms` for the connection as
+well. A request that waits for its turn among the streams is not timed: those ahead of it are.
+
+**A connection error ends every request on it**, each with what is known of whether it was acted
+on. Floods of control frames, empty frames and interim responses end the connection or the
+request at `ghoti.io-http`'s limits, and nothing is read while the server does not take what this
+end answers.
+
+**A connection serves one origin.** RFC 9113 section 9.1.1 allows a client to send requests for
+another origin on it when the certificate and the address fit. This one does not.
+
+## Which version
+
+`protocol` in a client's settings or a request's options says what may be spoken.
+
+| `protocol` | Over TLS | In the clear |
+| --- | --- | --- |
+| `GHCLI_PROTOCOL_ANY`, the default | `h2` and `http/1.1` are offered, and the server chooses | HTTP/1.1 |
+| `GHCLI_PROTOCOL_HTTP1` | only `http/1.1` is offered | HTTP/1.1 |
+| `GHCLI_PROTOCOL_HTTP2` | only `h2` is offered | HTTP/2 at once |
+
+**HTTP/2 asked for is never changed to HTTP/1.1 quietly.** Without `h2` in the server's answer the
+request fails before any of it is sent. In the clear nothing can be negotiated, so HTTP/2 there is
+for a server that is known to speak it (RFC 9113 section 3.3).
+
+**A server that says `HTTP_1_1_REQUIRED`** gets the request again over HTTP/1.1, and its origin is
+remembered for as long as the client lives, so the next request goes there directly. The last 1,024
+such origins are kept. A request that asked for HTTP/2 fails with the server's code instead.
+
 ## Requests
 
 `src/client/request.c` is a request from its start to its end. It waits for a connection,
@@ -338,14 +401,19 @@ made with the first and gone when nothing is left in it. The pools of a client s
 `net`'s design document has its rules.
 
 **What a connection is shared by.** Requests for the same scheme, host and port, with the
-same TLS settings and client certificate, under the same address rule. The rule is part
+same TLS settings, client certificate and choice of version, under the same address rule. The rule is part
 of it because a request that may only reach public addresses must not ride on a connection
 that another one made to a private address.
 
-**When a connection is not used again.** Its response said so or was HTTP/1.0 without
+**When a connection is not used again.** For HTTP/2, a GOAWAY, an error of the connection or the
+end of the stream numbers. For HTTP/1.1, its response said so or was HTTP/1.0 without
 `keep-alive`, or ended with the connection; octets came after the response, which would
 be read as the next one's; or the response was given up with more left than is worth
 reading. HTTP/1.1's engine knows all of these, and says that it has no room.
+
+**Requests that start together** share the first connection if it turns out to be HTTP/2. While the
+first dial goes on, those behind it wait for it up to 300 ms, and then dial for themselves, so a slow
+handshake does not hold them for its whole length. Where only HTTP/1.1 is possible nobody waits.
 
 **How long one is kept**: `pool_idle_ms`, and for new requests no longer than
 `connection_life_ms`. A `Keep-Alive: timeout=` makes the first shorter and never longer,
@@ -372,6 +440,7 @@ request is repeated only where that cannot do harm:
 | 408 on a connection that was kept | the same |
 | 421 | any request, once, on a new connection |
 | 417 to the library's own `Expect` | any request, once, without it |
+| `HTTP_1_1_REQUIRED` on a stream with no response | any request, over HTTP/1.1 (*Which version*) |
 
 It is sent three times at most. The retry after an unclear failure is not followed by
 another of its kind, as RFC 9110 section 9.2.2 has it, and it goes to a new connection
@@ -420,8 +489,8 @@ in the address tells apart from any other.
 
 ## TLS
 
-`https:` is HTTP/1.1 over TLS 1.3 or 1.2, with `http/1.1` offered in ALPN. The settings are
-`GHCLI_TlsSettings`, in `tls.h`.
+`https:` is HTTP over TLS 1.3 or 1.2, with the version chosen by ALPN (*Which version*). The settings
+are `GHCLI_TlsSettings`, in `tls.h`.
 
 **No setting skips a check.** Such a setting is found, copied and shipped. A program that
 talks to a server under a private authority, or a test to its own, trusts that authority's
@@ -446,8 +515,12 @@ once the request has gone, and is then `GHCLI_PROCESSED_MAYBE`.
 one, and there is no way to say every server: each server that asks for a certificate learns
 who is asking. An endpoint of `net` is made for each identity, and one for none, so neither a
 certificate nor a session made with it can reach another origin's connection. A server may ask
-after it has seen the request, which HTTP/1.1 has room for (RFC 9846 section 4.7.2) and HTTP/2
-does not (RFC 9113 section 9.2.3).
+after it has seen the request, which HTTP/1.1 has room for (RFC 9846 section 4.7.2). In HTTP/2 that
+ends the connection (RFC 9113 section 9.2.3), as does a renegotiation of TLS 1.2 (section 9.2.1): a
+server that has to ask there says `HTTP_1_1_REQUIRED`.
+
+**The suites HTTP/2 prohibits** (RFC 9113 appendix A) cannot be negotiated, because every TLS 1.2
+suite `tls` has is ephemeral and authenticated encryption.
 
 **Sessions** are kept in memory to resume with: two for an origin and identity, and
 `max_sessions` in all, the oldest dropped first. A TLS 1.3 ticket is used once, so that two

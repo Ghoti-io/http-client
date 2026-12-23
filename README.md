@@ -2,13 +2,13 @@
 
 Make HTTP requests from a C program, on an event loop.
 
-It speaks HTTP/1.1, with or without TLS. It is written in C17, works from C++, and is part of the
+It speaks HTTP/1.1 and HTTP/2, with or without TLS. It is written in C17, works from C++, and is part of the
 [Ghoti.io suite](https://github.com/Ghoti-io/suite).
 
 ## What's planned
 
-- HTTP/2 and WebSocket.
-- Proxies and reusing connections.
+- WebSocket.
+- Following redirects, and proxies.
 
 It is built on [HTTP](https://github.com/Ghoti-io/http),
 [Net](https://github.com/Ghoti-io/net) and
@@ -24,6 +24,8 @@ The library has not had its first release, so all of this can still change.
   [`request.h`](include/ghoti.io/http-client/request.h) and
   [`client.h`](include/ghoti.io/http-client/client.h). A server is made to wait when
   you are slow to read.
+- HTTP/2 where the server has it, with many requests on one connection. `protocol` in the
+  client's settings or a request's options asks for one version only.
 - Connections are kept and used again, and a request that finds one closed is sent on
   another when that is safe. Repeating a request because of a status such as 503 is
   yours to turn on, in [`retry.h`](include/ghoti.io/http-client/retry.h).

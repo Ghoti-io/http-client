@@ -43,12 +43,14 @@
 #include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/cutil/loop.h>
 #include <ghoti.io/cutil/mutex.h>
+#include <ghoti.io/http/h2frame.h>
 #include <ghoti.io/net/pool.h>
 #include <ghoti.io/security/random.h>
 
 #include <string.h>
 
 #include "../engine/engine.h"
+#include "../engine/h2.h"
 #include "internal.h"
 #include "link.h"
 #include "retry.h"
@@ -82,6 +84,7 @@ struct GHCLI_Request {
   int streams;          // content comes from the application
   int idempotent;
   int once;
+  GHCLI_Protocol protocol;
   void * extra;
   void (*extra_free)(void * extra);
 
@@ -319,6 +322,10 @@ static void on_ready(void * user, GNIO_PoolWait * wait, GNIO_PoolOutcome outcome
 // Wait for a connection.
 static void attempt(GHCLI_Request * r, GNIO_PoolUse use) {
   r->retry_at = GHCLI_NO_DEADLINE;
+  r->route.protocol = r->protocol != GHCLI_PROTOCOL_ANY ? r->protocol
+      : r->url->scheme != GHCLI_SCHEME_HTTPS || ghcli_origins_is_old(r->client, r->url)
+      ? GHCLI_PROTOCOL_HTTP1
+      : GHCLI_PROTOCOL_ANY;
   switch (ghcli_lane_acquire(
       r->client, r->loop, &r->route, use, on_ready, r, &r->wait)) {
   case GNIO_OK:
@@ -452,7 +459,12 @@ static void tell_end(void * user, const GHCLI_EngineEnd * end) {
   } else if (r->plan != GHCLI_RETRY_STOP) {
     again(r, r->plan);
   } else {
-    const GHCLI_RetryHow how = end->result == GHCLI_OK
+    const int old = end->code == GHTTP_H2_HTTP_1_1_REQUIRED;
+    if (old && r->protocol == GHCLI_PROTOCOL_ANY) {
+      ghcli_origins_note_old(r->client, r->url);
+    }
+    const GHCLI_RetryHow how =
+        end->result == GHCLI_OK || (old && r->protocol != GHCLI_PROTOCOL_ANY)
         ? GHCLI_RETRY_STOP
         : decide(r,
               (GHCLI_RetryFacts){.cause = end->cause, .processed = end->processed},
@@ -486,12 +498,14 @@ static void start_on(GHCLI_Request * r, GHCLI_Link * l) {
     note(r, l);
     r->link = NULL;
     ghcli_link_done(l);
-    // Content of unknown length cannot be sent to a server of HTTP/1.0.
-    ghcli_request_fail(r, begun == GHCLI_ERR_LIMIT ? GHCLI_ERR_INTERNAL : begun,
+    // Content of unknown length cannot be sent to a server of HTTP/1.0, nor a head to one
+    // of HTTP/2 that has said it is too large.
+    ghcli_request_fail(r, begun,
         begun == GHCLI_ERR_OOM ? GHCLI_CAUSE_MEMORY
             : begun == GHCLI_ERR_UNSUPPORTED ? GHCLI_CAUSE_PROTOCOL
+            : begun == GHCLI_ERR_LIMIT       ? GHCLI_CAUSE_LIMIT
                                              : GHCLI_CAUSE_INTERNAL,
-        NULL);
+        begun == GHCLI_ERR_LIMIT ? GHCLI_H2_HEAD_LIMIT : NULL);
   } else {
     r->attempts++;
     if (r->stream.sending) {
@@ -888,6 +902,7 @@ static void fill(GHCLI_Request * r, const GHCLI_RequestOptions * o, Block * b) {
 static int options_are_whole(const GHCLI_RequestOptions * o) {
   if (o == NULL || o->url == NULL || o->handler.on_end == NULL ||
       (o->fields == NULL && o->field_count != 0) ||
+      (unsigned)o->protocol > GHCLI_PROTOCOL_HTTP2 ||
       o->field_count >= SIZE_MAX / sizeof(GHCLI_EngineField) / 2) {
     return 0;
   }
@@ -939,7 +954,7 @@ static GHCLI_Result prepare(GHCLI_Request * r, const GHCLI_RequestOptions * o) {
       o->content_kind == GHCLI_CONTENT_STREAMED;
   r->idempotent =
       o->idempotent || ghcli_method_is_idempotent(q->method, q->method_len);
-  r->route = (GHCLI_Route){r->url, r->ruled ? &r->rule : NULL};
+  r->route = (GHCLI_Route){r->url, r->ruled ? &r->rule : NULL, r->protocol};
   // A tunnel is not an exchange, and HTTP/1.1's engine refuses it too.
   const int tunnel = q->method_len == 7 && memcmp(q->method, "CONNECT", 7) == 0;
   return tunnel || !ghcli_engine_request_is_good(q) ? GHCLI_ERR_INVALID : GHCLI_OK;
@@ -976,6 +991,8 @@ GHCLI_Result ghcli_request_create(GHCLI_Client * client,
   r->user = options->user;
   r->request_ms = timeouts.request_ms;
   r->once = options->once != 0;
+  r->protocol =
+      options->protocol != GHCLI_PROTOCOL_ANY ? options->protocol : client->protocol;
   r->retry_at = GHCLI_NO_DEADLINE;
   r->total_at = GHCLI_NO_DEADLINE;
   r->ruled = client->ruled || options->address_rule != NULL;

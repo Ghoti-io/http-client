@@ -49,6 +49,12 @@
 extern "C" {
 #endif
 
+/** How many servers are remembered to want HTTP/1.1. */
+#define GHCLI_OLD_ORIGINS_MAX 1024u
+
+/** A server that asked for HTTP/1.1 (origins.c). */
+typedef struct GHCLI_OldOrigin GHCLI_OldOrigin;
+
 /** The connections of one loop (lane.c). */
 typedef struct GHCLI_Lane GHCLI_Lane;
 
@@ -72,10 +78,20 @@ struct GHCLI_Client {
   GCU_MUTEX_T lock;
   GHCLI_Lane * lanes;            ///< Under the lock.
   GHCLI_RetryBudget retries;     ///< Under the lock.
+  GHCLI_Protocol protocol;
+  GHCLI_OldOrigin * old_origins; ///< The newest first; under the lock.
+  size_t old_origin_count;
 };
 
 /** The clock every engine and time limit is on. */
 uint64_t ghcli_now_ms(void);
+
+/** Remember that the server of @p url wants HTTP/1.1, for as long as there is a client.
+ *  Without memory for it, it is asked again. */
+void ghcli_origins_note_old(GHCLI_Client * client, const GHCLI_Url * url);
+/** Whether it is remembered. */
+int ghcli_origins_is_old(GHCLI_Client * client, const GHCLI_Url * url);
+void ghcli_origins_clear(GHCLI_Client * client);
 
 /** Keep something with a request, freed with @p free_fn when the request is. One. */
 void ghcli_request_attach(

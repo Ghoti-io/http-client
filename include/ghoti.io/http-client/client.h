@@ -85,6 +85,8 @@ typedef struct GHCLI_ClientConfig {
   /** When a request is sent again because of its response's status; never, by default
    *  (retry.h). */
   GHCLI_RetryPolicy retry;
+  /** Which version of HTTP requests go in that do not say. */
+  GHCLI_Protocol protocol;
   GHCLI_TlsSettings tls; ///< How `https:` origins are trusted (tls.h).
 } GHCLI_ClientConfig;
 

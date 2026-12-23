@@ -135,6 +135,9 @@ def wait_for(port, name):
 
 
 PLAIN = ["nginx", "apache2", "go", "http-server"]
+# HTTP/2: the environment's name for the port. All but the last over TLS.
+H2 = {"nginx/h2": "NGINX_H2_PORT", "apache2/h2": "APACHE_H2_PORT", "go/h2": "GO_H2_PORT",
+      "nghttpd/h2": "NGHTTPD_PORT", "nghttpd/plain": "NGHTTPD_PLAIN_PORT"}
 # The TLS servers: serve's words, without the port.
 TLS = [p + "/" + c for p in ("openssl", "gnutls")
        for c in ("server", "server+12", "server+asks", "server+12+asks", "other",
@@ -170,6 +173,74 @@ def tls_cases():
                             ("stranger", "cert-issuer"), ("misused", "cert-invalid")):
             add(kind, "a certificate that is " + cause, ca + get,
                 dict(refused, cause=cause))
+    return out
+
+
+def h2_cases(big):
+    """HTTP/2, chosen by ALPN unless the arguments say otherwise."""
+    whole = {"cause": "none", "processed": "2", "version": "2"}
+    ok = dict(whole, status="200")
+    small = dict(ok, **content(b"hello\n"))
+    file_big = dict(ok, **content(big))
+    none = content(b"")
+    sent = ["--size", str(BIG)]
+    stream = ["--stream", str(BIG)]
+    get = ["GET", "@/small.txt"]
+    out = []
+
+    def add(peer, name, args, wanted):
+        ca = [] if peer in ("nghttpd/plain", "http-server") else ["--ca", "/certs/root.der"]
+        out.append((peer, "HTTP/2: " + name, ca + args, wanted))
+    for peer in ("nginx/h2", "apache2/h2", "nghttpd/h2"):
+        add(peer, "a file", get, small)
+        add(peer, "a large file", ["GET", "@/big.bin"], file_big)
+        add(peer, "HEAD has no content", ["HEAD", "@/big.bin"], dict(ok, **none))
+        add(peer, "the connection is kept", ["--times", "20"] + get,
+            dict(small, same="20", reused="19"))
+        add(peer, "60 at once", ["--at-once", "60"] + get, dict(small, same="60"))
+        add(peer, "8 large ones at once", ["--at-once", "8", "GET", "@/big.bin"],
+            dict(file_big, same="8"))
+    for peer in ("nginx/h2", "apache2/h2", "go/h2"):
+        page = "@/hints" if peer == "go/h2" else "@/small.txt"
+        add(peer, "HTTP/1.1 when asked for", ["--http1", "GET", page],
+            {"status": "200", "cause": "none", "version": "1"})
+    add("nginx/h2", "204", ["GET", "@/nothing"], dict(whole, status="204", **none))
+    add("nginx/h2", "an upload refused by its length", sent + ["POST", "@/small.txt"],
+        dict(whole, status="413", stopped="1"))
+    add("nginx/h2", "a connection for 7 requests, 50 times",
+        ["--times", "50", "GET", "@/few/small.txt"], dict(small, same="50"))
+    add("nginx/h2", "and 50 at once", ["--at-once", "50", "GET", "@/few/small.txt"],
+        dict(small, same="50"))
+    for name, how in (("a known length", sent), ("no known length", stream)):
+        add("apache2/h2", "an upload of %s comes back" % name,
+            how + ["POST", "@/cgi/echo"], file_big)
+        add("nghttpd/h2", "an upload of %s comes back" % name,
+            how + ["POST", "@/any"], file_big)
+        add("nghttpd/plain", "an upload of %s comes back" % name,
+            ["--http2"] + how + ["POST", "@/any"], file_big)
+        add("http-server", "an upload of %s comes back" % name,
+            ["--http2"] + how + ["POST", "@/any"], file_big)
+    add("apache2/h2", "304 has no content",
+        ["--field", "If-None-Match", "*", "GET", "@/big.bin"],
+        dict(whole, status="304", **none))
+    add("go/h2", "an upload with a trailer, and one back",
+        stream + ["--sum", "POST", "@/echo"], dict(file_big, read="%d whole" % BIG))
+    add("go/h2", "8 uploads at once", ["--at-once", "8"] + sent + ["PUT", "@/echo"],
+        dict(file_big, same="8", read="%d" % BIG))
+    add("go/h2", "it says to continue", ["--expect"] + sent + ["PUT", "@/echo"],
+        dict(file_big, interim="100"))
+    add("go/h2", "early hints", ["GET", "@/hints"],
+        dict(ok, interim="103103", **content(b"after hints")))
+    add("go/h2", "an answer before the content is read",
+        ["--stream", str(BIG * 8), "POST", "@/early"],
+        dict(whole, status="403", stopped="1"))
+    add("go/h2", "content as it is made", ["GET", "@/slow"],
+        dict(ok, **content(b"".join(b"part %d\n" % i for i in range(5)))))
+    add("go/h2", "content that is cut by a reset", ["GET", "@/cut"],
+        {"status": "200", "cause": "refused", "bytes": "14", "processed": "2"})
+    add("nghttpd/plain", "a file", ["--http2"] + get, small)
+    add("http-server", "40 at once", ["--http2", "--at-once", "40", "GET", "@/whoami"],
+        dict(ok, same="40"))
     return out
 
 
@@ -257,11 +328,11 @@ def cases(big):
     ]
 
 
-SAYS = {"nginx": "nginx/", "apache2": "Apache/", "go": "go1."}
+SAYS = {"nginx": "nginx/", "apache2": "Apache/", "go": "go1.", "nghttpd": "nghttpd"}
 
 
 def ask(box, peer, args, port):
-    scheme = "https" if peer in TLS else "http"
+    scheme = "https" if peer in TLS or peer in H2 and peer != "nghttpd/plain" else "http"
     args = [a.replace("@", "%s://127.0.0.1:%d" % (scheme, port), 1) if a.startswith("@") else a
             for a in args]
     out = run("exec", box, ARGS.ask, *args).decode()
@@ -280,10 +351,13 @@ def main():
                        *args).decode().strip()
             started.append(name)
             return name
-        ports = dict(zip(PLAIN + TLS, free_ports(len(PLAIN + TLS))))
+        names = PLAIN + list(H2) + TLS
+        ports = dict(zip(names, free_ports(len(names))))
         servers = [start("-e", "NGINX_PORT=%d" % ports["nginx"],
                          "-e", "APACHE_PORT=%d" % ports["apache2"],
                          "-e", "GO_PORT=%d" % ports["go"],
+                         *[x for name, env in H2.items()
+                           for x in ("-e", "%s=%d" % (env, ports[name]))],
                          "-e", "TLS_SERVERS=" + " ".join(
                              "%s:%d" % (p, ports[p]) for p in TLS),
                          "-v", ARGS.certs + ":/certs:ro", image,
@@ -294,7 +368,7 @@ def main():
         box = start(*mounts, "-v", ARGS.certs + ":/certs:ro", BUILD_IMAGE, "sleep", LIFETIME)
         for name, port in ports.items():
             wait_for(port, name)
-        table = cases(big) + tls_cases()
+        table = cases(big) + h2_cases(big) + tls_cases()
         for peer, name, args, wanted in table:
             done += 1
             got = ask(box, peer, args, ports[peer])
@@ -302,7 +376,7 @@ def main():
                      for k, v in wanted.items() if not (
                          int(got.get(k, -1)) in v if isinstance(v, range)
                          else got.get(k) == v)]
-            if not got["server"].startswith(SAYS.get(peer, "")):
+            if not got["server"].startswith(SAYS.get("" if peer in TLS else peer.split("/")[0], "")):
                 wrong.append("server is %r" % got["server"])
             failed += bool(wrong)
             print("interop: %s: %s: %s" % (

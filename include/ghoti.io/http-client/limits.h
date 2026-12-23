@@ -127,8 +127,9 @@ typedef struct GHCLI_Limits {
   /**
    * Content received and not yet read by the application, for one response. At
    * this many bytes the server is made to wait. HTTP/2 announces it as a window,
-   * which cannot pass 2^31-1 (RFC 9113 section 6.9.1). At most
-   * ::GHCLI_Limits.max_memory_bytes.
+   * which cannot pass 2^31-1 (RFC 9113 section 6.9.1). Until the server has
+   * acknowledged a window below 65,535 it may still use that many (section 6.9.2).
+   * At most ::GHCLI_Limits.max_memory_bytes.
    */
   uint64_t max_stream_buffered_bytes;
   /**

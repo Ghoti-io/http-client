@@ -54,6 +54,7 @@ extern "C" {
 typedef struct GHCLI_Route {
   const GHCLI_Url * url;
   const GNIO_AddressRule * rule; ///< NULL for none.
+  GHCLI_Protocol protocol; ///< Never ::GHCLI_PROTOCOL_ANY for an `http:` URL.
 } GHCLI_Route;
 
 /**
@@ -80,6 +81,7 @@ typedef struct GHCLI_Link {
   // Which.
   GHCLI_Url * url;
   size_t tls_number; ///< Of its TLS endpoint.
+  GHCLI_Protocol protocol; ///< As asked for, and then as it is.
 
   // What opening it came to. The phase stays at the last one reached.
   GHCLI_Phase phase;
@@ -117,10 +119,14 @@ typedef struct GHCLI_Link {
 GNIO_Result ghcli_link_open(GHCLI_Client * client, GCU_Loop * loop,
     GNIO_PoolPlace * place, const GHCLI_Route * route);
 
+/** The server asked to renegotiate, which `tls` has refused. HTTP/2 does not go on after it
+ *  (RFC 9113 section 9.2.1). */
+void ghcli_link_renegotiated(GHCLI_Link * link);
+
 /** Fill in the endpoint and the name to check the certificate against, both borrowed
- *  from the client and @p url. Returns the endpoint's number. */
-size_t ghcli_link_tls(
-    const GHCLI_Client * client, const GHCLI_Url * url, GNIO_DialOptions * options);
+ *  from the client and the route's URL. Returns the endpoint's number. */
+size_t ghcli_link_tls(const GHCLI_Client * client, const GHCLI_Route * route,
+    GNIO_DialOptions * options);
 
 /** The pool wants it closed. */
 void ghcli_link_close(GHCLI_Link * link);

@@ -8,8 +8,9 @@
 # here; it fails, never skips, when anything differs.
 #
 # Raising a pin is a commit of its own: a new version of a peer is new behavior to read.
-nginx	localhost/ghoti-http-client-oracle-peers:deb13-4	1.26.3-3+deb13u9	files: ranges, validators, a refused upload, content that ends with the connection, connections kept for so many requests or so long
-apache2	localhost/ghoti-http-client-oracle-peers:deb13-4	2.4.68-1~deb13u1	files, and a CGI program that sends back what it was sent, in chunks
-go	localhost/ghoti-http-client-oracle-peers:deb13-4	go1.24.4	net/http: interim responses, trailers both ways, an answer before the content was read
-openssl	localhost/ghoti-http-client-oracle-peers:deb13-4	3.5.7-1~deb13u2	s_server: files over TLS, with each certificate of tests/data/tls
-gnutls-bin	localhost/ghoti-http-client-oracle-peers:deb13-4	3.8.9-3+deb13u4	gnutls-serv: a page over TLS, the same way
+nginx	localhost/ghoti-http-client-oracle-peers:deb13-6	1.26.3-3+deb13u9	files: ranges, validators, a refused upload, content that ends with the connection, connections kept for so many requests or so long
+apache2	localhost/ghoti-http-client-oracle-peers:deb13-6	2.4.68-1~deb13u1	files, and a CGI program that sends back what it was sent, in chunks
+nghttp2-server	localhost/ghoti-http-client-oracle-peers:deb13-6	1.64.0-1.1+deb13u1	nghttpd: HTTP/2 only, over TLS and without; files, and an upload sent back
+go	localhost/ghoti-http-client-oracle-peers:deb13-6	go1.24.4	net/http: interim responses, trailers both ways, an answer before the content was read
+openssl	localhost/ghoti-http-client-oracle-peers:deb13-6	3.5.7-1~deb13u2	s_server: files over TLS, with each certificate of tests/data/tls
+gnutls-bin	localhost/ghoti-http-client-oracle-peers:deb13-6	3.8.9-3+deb13u4	gnutls-serv: a page over TLS, the same way

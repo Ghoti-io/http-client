@@ -69,8 +69,10 @@ GHCLI_Result ghcli_tls_create(const GHCLI_TlsSettings * settings,
 /** Take it apart. 0 while a connection or a fetch still uses it: call it again. */
 int ghcli_tls_destroy(GHCLI_Tls * tls);
 
-/** The number of the endpoint for the origin of @p url: the same one each time. */
-size_t ghcli_tls_choose(const GHCLI_Tls * tls, const GHCLI_Url * url);
+/** The number of the endpoint for the origin of @p url that offers @p protocol: the same
+ *  one each time. */
+size_t ghcli_tls_choose(
+    const GHCLI_Tls * tls, const GHCLI_Url * url, GHCLI_Protocol protocol);
 
 /** The endpoint of a number. */
 GNIO_TlsEndpoint * ghcli_tls_endpoint(const GHCLI_Tls * tls, size_t number);

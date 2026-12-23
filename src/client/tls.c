@@ -23,7 +23,8 @@
  *
  * What TLS connections are made with (tls.h).
  *
- * An endpoint is made for each identity, and one for no identity, when the client is. An
+ * An endpoint is made for each identity, and for none, with each choice of protocols that
+ * can be offered (GHCLI_Protocol), when the client is. An
  * identity is thereby part of the endpoint: a certificate for one origin cannot be shown
  * to another, nor can a session made with it be offered there.
  */
@@ -38,6 +39,9 @@
 #include <string.h>
 
 #include "tls.h"
+
+/** The values of GHCLI_Protocol. */
+#define PROTOCOLS 3u
 
 typedef struct Endpoint {
   GTLS_ContextConfig config; // the endpoint's settings point here while it lives
@@ -56,8 +60,8 @@ struct GHCLI_Tls {
   GHCLI_Sessions * sessions;
   GHCLI_ChooseIdentityFn choose;
   void * choose_user;
-  size_t count;
-  Endpoint * endpoints; // the first has no identity
+  size_t count; // of all
+  Endpoint * endpoints; // PROTOCOLS for each identity; the first have none
 };
 
 void ghcli_tls_settings_default(GHCLI_TlsSettings * settings) {
@@ -186,8 +190,9 @@ static GHCLI_Result make_fetcher(GHCLI_Tls * t, const GHCLI_TlsSettings * s,
 
 // @p id is NULL for the endpoint without one.
 static GHCLI_Result make_endpoint(GHCLI_Tls * t, const GHCLI_TlsSettings * s,
-    const GHCLI_TlsIdentity * id, Endpoint * e, const char ** why) {
-  static const char * const http1[] = {"http/1.1"};
+    const GHCLI_TlsIdentity * id, GHCLI_Protocol protocol, Endpoint * e,
+    const char ** why) {
+  static const char * const both[] = {"h2", "http/1.1"};
   GTLS_ContextConfig * c = &e->config;
   gtls_context_config_default(c);
   c->versions = s->versions;
@@ -229,14 +234,17 @@ static GHCLI_Result make_endpoint(GHCLI_Tls * t, const GHCLI_TlsSettings * s,
     c->chain_count = id->chain_count;
     c->key = id->key;
     // A server may ask once it has seen which resource is wanted. HTTP/1.1 has room for
-    // that (RFC 9846 section 4.7.2); HTTP/2 forbids it (RFC 9113 section 9.2.3).
-    c->post_handshake_auth = (s->versions & GTLS_VERSION_TLS13) != 0;
+    // that (RFC 9846 section 4.7.2). HTTP/2 has not, and
+    // `tls` ends a connection that asks there (RFC 9113 section 9.2.3): the server
+    // says HTTP_1_1_REQUIRED, and gets a connection where it may.
+    c->post_handshake_auth = protocol != GHCLI_PROTOCOL_HTTP2 &&
+        (s->versions & GTLS_VERSION_TLS13) != 0;
   }
   GNIO_TlsSettings n;
   gnio_tls_settings_default(&n);
   n.config = c;
-  n.alpn = http1;
-  n.alpn_count = 1;
+  n.alpn = protocol == GHCLI_PROTOCOL_HTTP1 ? both + 1 : both;
+  n.alpn_count = protocol == GHCLI_PROTOCOL_ANY ? 2 : 1;
   n.trust = t->trust;
   if (t->fetcher != NULL) {
     c->revocation_fetch = GTLS_REVOCATION_FETCH_ON;
@@ -264,7 +272,7 @@ static GHCLI_Result make(GHCLI_Tls * t, const GHCLI_TlsSettings * s,
     *why = "identities are counted and not given";
     return GHCLI_ERR_INVALID;
   }
-  if (s->identity_count >= SIZE_MAX / sizeof(Endpoint)) {
+  if (s->identity_count >= SIZE_MAX / sizeof(Endpoint) / PROTOCOLS - 1) {
     return GHCLI_ERR_OOM;
   }
   t->choose = s->choose_identity;
@@ -291,14 +299,15 @@ static GHCLI_Result make(GHCLI_Tls * t, const GHCLI_TlsSettings * s,
     }
   }
   t->endpoints =
-      gcu_allocator_calloc(t->alloc, s->identity_count + 1, sizeof *t->endpoints);
+      gcu_allocator_calloc(t->alloc, (s->identity_count + 1) * PROTOCOLS, sizeof *t->endpoints);
   if (t->endpoints == NULL) {
     return GHCLI_ERR_OOM;
   }
-  t->count = s->identity_count + 1;
+  t->count = (s->identity_count + 1) * PROTOCOLS;
   for (size_t i = 0; i < t->count && r == GHCLI_OK; i++) {
-    r = make_endpoint(
-        t, s, i == 0 ? NULL : &s->identities[i - 1], &t->endpoints[i], why);
+    r = make_endpoint(t, s,
+        i < PROTOCOLS ? NULL : &s->identities[i / PROTOCOLS - 1],
+        (GHCLI_Protocol)(i % PROTOCOLS), &t->endpoints[i], why);
   }
   return r;
 }
@@ -388,17 +397,19 @@ static int fits(const Endpoint * e, const GHCLI_Url * url) {
   return strlen(want) == len && memcmp(want, host, len) == 0;
 }
 
-size_t ghcli_tls_choose(const GHCLI_Tls * t, const GHCLI_Url * url) {
+size_t ghcli_tls_choose(
+    const GHCLI_Tls * t, const GHCLI_Url * url, GHCLI_Protocol protocol) {
+  const size_t identities = t->count / PROTOCOLS;
+  size_t which = 0;
   if (t->choose != NULL) {
     const size_t chosen = t->choose(t->choose_user, url);
-    return chosen < t->count - 1 ? chosen + 1 : 0;
-  }
-  for (size_t i = 1; i < t->count; i++) {
-    if (fits(&t->endpoints[i], url)) {
-      return i;
+    which = chosen < identities - 1 ? chosen + 1 : 0;
+  } else {
+    for (size_t i = 1; i < identities && which == 0; i++) {
+      which = fits(&t->endpoints[i * PROTOCOLS], url) ? i : 0;
     }
   }
-  return 0;
+  return which * PROTOCOLS + (size_t)protocol;
 }
 
 GNIO_TlsEndpoint * ghcli_tls_endpoint(const GHCLI_Tls * t, size_t number) {

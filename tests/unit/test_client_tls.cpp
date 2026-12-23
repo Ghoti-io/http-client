@@ -56,6 +56,14 @@ struct Site {
   }
 };
 
+/** The number of the identity it chooses, from 1; 0 for none. */
+size_t chosen(const Client & c, const Url & u) {
+  const size_t any = ghcli_tls_choose(c.c->tls, u.u, GHCLI_PROTOCOL_ANY);
+  EXPECT_EQ(ghcli_tls_choose(c.c->tls, u.u, GHCLI_PROTOCOL_HTTP1), any + 1);
+  EXPECT_EQ(ghcli_tls_choose(c.c->tls, u.u, GHCLI_PROTOCOL_HTTP2), any + 2);
+  return any / 3;
+}
+
 const GTLS_Suite kChaCha[] = {GTLS_SUITE_CHACHA20_POLY1305_SHA256};
 
 void only12(GTLS_ContextConfig & c) {
@@ -438,7 +446,7 @@ TEST(ClientIdentity, IsMatchedByHostAndPort) {
   Client c(loop, cfg);
   auto chosen = [&](const char * url) {
     Url u(url);
-    return ghcli_tls_choose(c.c->tls, u.u);
+    return ::chosen(c, u);
   };
   EXPECT_EQ(chosen("https://one.test/a?b"), 1u);
   EXPECT_EQ(chosen("https://ONE.test."), 1u);
@@ -471,11 +479,11 @@ TEST(ClientIdentity, MayBeChosenByTheApplication) {
   };
   Client c(loop, cfg);
   Url u("https://one.test/");
-  EXPECT_EQ(ghcli_tls_choose(c.c->tls, u.u), 2u);
+  EXPECT_EQ(chosen(c, u), 2u);
   answer = GHCLI_NO_IDENTITY;
-  EXPECT_EQ(ghcli_tls_choose(c.c->tls, u.u), 0u);
+  EXPECT_EQ(chosen(c, u), 0u);
   answer = 2; // there is no such one
-  EXPECT_EQ(ghcli_tls_choose(c.c->tls, u.u), 0u) << "[check: identity-out-of-range]";
+  EXPECT_EQ(chosen(c, u), 0u) << "[check: identity-out-of-range]";
 }
 
 TEST(ClientTls, SettingsItCannotUseAreExplained) {
@@ -600,12 +608,15 @@ TEST(ClientSessions, AreBoundedTheOldestGoingFirst) {
   Client c(site.loop, cfg);
   GHCLI_Sessions * all = ghcli_tls_sessions(c.c->tls);
   const std::string port = std::to_string(site.server.port);
-  // Three handshakes at once, so that none resumes another: two are kept.
+  // Three handshakes at once, so that none resumes another: two are kept. Only HTTP/1.1
+  // is offered, as the later ones would otherwise wait to share the first's connection.
   {
     Told t[3];
     Url u("https://a.server.test:" + port);
     for (Told & one : t) {
-      one.start(c, one.options(u));
+      GHCLI_RequestOptions o = one.options(u);
+      o.protocol = GHCLI_PROTOCOL_HTTP1;
+      one.start(c, o);
     }
     for (Told & one : t) {
       ASSERT_TRUE(one.finish(site.loop));
@@ -613,10 +624,9 @@ TEST(ClientSessions, AreBoundedTheOldestGoingFirst) {
     }
   }
   EXPECT_EQ(ghcli_sessions_count(all), 2u) << "[check: session-two-an-origin]";
-  auto has = [&](const char * host) {
+  auto has = [&](const char * host, GHCLI_Protocol offered = GHCLI_PROTOCOL_ANY) {
     Url u(std::string("https://") + host + ":" + port);
-    GNIO_TlsSession * s =
-        ghcli_sessions_take(all, 0, u.u, gnio_clock_unix_s(gnio_clock_system()));
+    GNIO_TlsSession * s = ghcli_sessions_take(all, offered, u.u, gnio_clock_unix_s(gnio_clock_system()));
     gnio_tls_session_release(s);
     return s != nullptr;
   };
@@ -626,7 +636,7 @@ TEST(ClientSessions, AreBoundedTheOldestGoingFirst) {
     ASSERT_EQ(t.why(), "none receiving 2 -");
   }
   EXPECT_EQ(ghcli_sessions_count(all), 3u) << "[check: session-bounded]";
-  EXPECT_FALSE(has("a.server.test"));
+  EXPECT_FALSE(has("a.server.test", GHCLI_PROTOCOL_HTTP1));
   EXPECT_TRUE(has("b.server.test"));
   EXPECT_TRUE(has("c.server.test"));
   EXPECT_TRUE(has("d.server.test"));

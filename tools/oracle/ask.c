@@ -25,16 +25,19 @@
  * line of `name=value`, separated by tabs:
  *
  *     ask [--size N | --stream N] [--expect] [--sum] [--field NAME VALUE]
- *         [--ca FILE] [--cert FILE KEY] [--times N] [--pause FROM TO] METHOD URL
+ *         [--ca FILE] [--cert FILE KEY] [--times N] [--at-once N] [--pause FROM TO]
+ *         [--http1 | --http2] METHOD URL
  *
  * `--size` sends N octets of a declared length and `--stream` as many without one; both
- * are the text the servers have as a file. `--sum` adds a trailer. The content that comes
- * back is reported by its length and its FNV-1a hash. `--ca` trusts one root, without which
+ * are the text the servers have as a file. `--sum` adds a trailer, announced in a field. The
+ * content that comes back is reported by its length and its FNV-1a hash. `--ca` trusts one root, without which
  * nothing is trusted, and `--cert` is a certificate for the URL's origin, all in DER.
  * `--times` makes the request N times, one after another, and reports the last, how many
  * came to what the first did (`same`), how many went on a connection that was kept
  * (`reused`), and the most times one was sent (`attempts`). `--pause` waits between them, from
  * FROM to TO milliseconds, a millisecond longer each time and then from FROM again.
+ * `--at-once` makes N each time, and the pause is between the times. `--http1` and `--http2`
+ * take no other version.
  */
 
 #include <ghoti.io/http-client/http-client.h>
@@ -47,12 +50,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/** The most `--at-once` takes. */
+#define AT_ONCE_MAX 100
+
 typedef struct Ask {
   uint64_t size;
   uint64_t sent;
   int sum;
   int done;
   int status;
+  unsigned version;
   int interim;
   int stopped;
   uint64_t bytes;
@@ -88,6 +95,7 @@ static void on_head(void * user, GHCLI_Request * r, const GHCLI_Head * head) {
   (void)r;
   Ask * a = user;
   a->status = head->status;
+  a->version = head->major;
   a->stopped = head->content_stopped;
   copy_field(head->fields, "server", a->server, sizeof a->server);
 }
@@ -202,6 +210,7 @@ int main(int argc, char ** argv) {
   const char * cert = NULL;
   const char * key = NULL;
   int times = 1;
+  int at_once = 1;
   int from = 0;
   int to = 0;
   int i = 1;
@@ -212,6 +221,12 @@ int main(int argc, char ** argv) {
       a.sum = 1;
     } else if (strcmp(argv[i], "--times") == 0 && i + 1 < argc) {
       times = atoi(argv[++i]);
+    } else if (strcmp(argv[i], "--at-once") == 0 && i + 1 < argc) {
+      at_once = atoi(argv[++i]);
+    } else if (strcmp(argv[i], "--http1") == 0) {
+      o.protocol = GHCLI_PROTOCOL_HTTP1;
+    } else if (strcmp(argv[i], "--http2") == 0) {
+      o.protocol = GHCLI_PROTOCOL_HTTP2;
     } else if (strcmp(argv[i], "--pause") == 0 && i + 2 < argc) {
       from = atoi(argv[++i]);
       to = atoi(argv[++i]);
@@ -235,9 +250,15 @@ int main(int argc, char ** argv) {
       break;
     }
   }
-  if (argc - i != 2 || times < 1 || from < 0 || to < from) {
+  if (argc - i != 2 || times < 1 || at_once < 1 || at_once > AT_ONCE_MAX || from < 0 || to < from) {
     fprintf(stderr, "usage: ask [options] METHOD URL\n");
     return 2;
+  }
+  if (a.sum && o.field_count == 0) {
+    // Go hands a handler only the trailers that were announced (RFC 9110 section 6.6.2).
+    field = (GHCLI_Field){"Trailer", 7, "X-Sum", 5, 0};
+    o.fields = &field;
+    o.field_count = 1;
   }
   GHCLI_Url * url = NULL;
   GHCLI_ClientConfig config;
@@ -246,9 +267,7 @@ int main(int argc, char ** argv) {
   config.timeouts.request_ms = 20000;
   GHCLI_Client * client = NULL;
   GCU_Loop * loop = NULL;
-  GHCLI_Request * request = NULL;
   o.method = argv[i];
-  o.user = &a;
   o.handler = (GHCLI_RequestHandler){.on_interim = on_interim,
       .on_head = on_head,
       .on_content = on_content,
@@ -265,6 +284,8 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "ask: %s\n", problem != NULL ? problem : ghcli_result_string(r));
     return 2; // What was made goes with the process.
   }
+  static Ask all[AT_ONCE_MAX];
+  static GHCLI_Request * requests[AT_ONCE_MAX];
   const Ask fresh = a;
   Ask first = a;
   int same = 0;
@@ -278,24 +299,31 @@ int main(int argc, char ** argv) {
     for (uint64_t now; (now = gnio_clock_monotonic_ms(gnio_clock_system())) < until;) {
       (void)gcu_loop_run_once(loop, (int)(until - now));
     }
-    a = fresh;
-    if ((r = ghcli_request_create(client, &o, &request)) != GHCLI_OK ||
-        (r = ghcli_request_start(request, loop)) != GHCLI_OK) {
-      fprintf(stderr, "ask: %s\n", ghcli_result_string(r));
-      return 2;
+    for (int k = 0; k < at_once; k++) {
+      all[k] = fresh;
+      o.user = &all[k];
+      if ((r = ghcli_request_create(client, &o, &requests[k])) != GHCLI_OK ||
+          (r = ghcli_request_start(requests[k], loop)) != GHCLI_OK) {
+        fprintf(stderr, "ask: %s\n", ghcli_result_string(r));
+        return 2;
+      }
     }
-    while (!a.done) {
-      (void)gcu_loop_run_once(loop, 1000);
-    }
-    ghcli_request_release(request);
-    if (n == 0) {
-      first = a;
-    }
-    same += a.status == first.status && a.end.cause == first.end.cause &&
-        a.bytes == first.bytes && a.hash == first.hash;
-    reused += a.end.reused != 0;
-    if ((int)a.end.attempts > attempts) {
-      attempts = (int)a.end.attempts;
+    for (int k = 0; k < at_once; k++) {
+      while (!all[k].done) {
+        (void)gcu_loop_run_once(loop, 1000);
+      }
+      ghcli_request_release(requests[k]);
+      a = all[k];
+      if (n == 0 && k == 0) {
+        first = a;
+      }
+      same += a.status == first.status && a.version == first.version &&
+          a.end.cause == first.end.cause && a.bytes == first.bytes &&
+          a.hash == first.hash;
+      reused += a.end.reused != 0;
+      if ((int)a.end.attempts > attempts) {
+        attempts = (int)a.end.attempts;
+      }
     }
   }
   while (ghcli_client_destroy(client) != GHCLI_OK) {
@@ -303,11 +331,11 @@ int main(int argc, char ** argv) {
   }
   (void)gcu_loop_destroy(loop);
   ghcli_url_free(url);
-  printf("status=%d\tcause=%s\tphase=%s\tprocessed=%d\tbytes=%" PRIu64
+  printf("status=%d\tversion=%u\tcause=%s\tphase=%s\tprocessed=%d\tbytes=%" PRIu64
          "\thash=%016" PRIx64 "\tinterim=%d\tstopped=%d\tread=%s\tserver=%s"
          "\ttls=%04x\tresumed=%d\tshown=%d\tfailure=%d\talert=%u"
          "\tsame=%d\treused=%d\tattempts=%d\n",
-      a.status, ghcli_cause_string(a.end.cause), ghcli_phase_string(a.end.phase),
+      a.status, a.version, ghcli_cause_string(a.end.cause), ghcli_phase_string(a.end.phase),
       (int)a.end.processed, a.bytes, a.hash, a.interim, a.stopped, a.read, a.server,
       (unsigned)a.end.tls.version, a.end.tls.resumed,
       a.end.tls.client_auth == GTLS_CLIENT_AUTH_AUTHENTICATED,

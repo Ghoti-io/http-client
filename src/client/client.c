@@ -53,6 +53,7 @@ void ghcli_client_config_default(GHCLI_ClientConfig * config) {
     ghcli_timeouts_default(&config->timeouts);
     ghcli_retry_policy_default(&config->retry);
     ghcli_tls_settings_default(&config->tls);
+    config->protocol = GHCLI_PROTOCOL_ANY;
   }
 }
 
@@ -68,6 +69,7 @@ static int take_apart(GHCLI_Client * c) {
     return 0;
   }
   c->tls = NULL;
+  ghcli_origins_clear(c);
   if (gnio_pool_total_destroy(c->total) != GNIO_OK) {
     return 0;
   }
@@ -130,6 +132,10 @@ GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
       ghcli_retry_policy_validate(&config->retry, why) != GHCLI_OK) {
     return GHCLI_ERR_INVALID;
   }
+  if ((unsigned)config->protocol > GHCLI_PROTOCOL_HTTP2) {
+    *why = "protocol is none of its values";
+    return GHCLI_ERR_INVALID;
+  }
   if (!ghttp_field_is_sendable("User-Agent", 10, agent, agent_len)) {
     *why = "user_agent is no field value";
     return GHCLI_ERR_INVALID;
@@ -150,6 +156,7 @@ GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
   c->limits = config->limits;
   c->timeouts = config->timeouts;
   c->retry = config->retry;
+  c->protocol = config->protocol;
   if (config->address_rule != NULL) {
     c->ruled = 1;
     c->rule = *config->address_rule;

@@ -106,6 +106,18 @@ typedef enum GHCLI_ContentKind {
   GHCLI_CONTENT_STREAMED
 } GHCLI_ContentKind;
 
+/** @brief Which version of HTTP a request may go in. */
+typedef enum GHCLI_Protocol {
+  /** In a request, what its client says. In a client, HTTP/2 where an `https:` server
+   *  takes it, else HTTP/1.1 (RFC 9113 section 3.2). A server that then asks for HTTP/1.1
+   *  gets it, and is remembered. */
+  GHCLI_PROTOCOL_ANY = 0,
+  GHCLI_PROTOCOL_HTTP1, ///< HTTP/1.1 only.
+  /** HTTP/2 only: a server that does not take it fails the request. To an `http:` URL it is
+   *  spoken without asking, which needs a server known to take it (section 3.3). */
+  GHCLI_PROTOCOL_HTTP2
+} GHCLI_Protocol;
+
 /** @brief The head of a response, interim or final. */
 typedef struct GHCLI_Head {
   unsigned major;      ///< The version: 1 or 2.
@@ -268,6 +280,7 @@ typedef struct GHCLI_RequestOptions {
    *  promise it are those of IANA's registry, GET, HEAD, PUT and DELETE among them. */
   int idempotent;
   int once; ///< Never send it again, whatever happens.
+  GHCLI_Protocol protocol; ///< Which version of HTTP.
   /** This request's own ::GHCLI_Timeouts.request_ms; 0 is the client's. */
   uint64_t request_ms;
   GHCLI_RequestHandler handler; ///< Who is told.

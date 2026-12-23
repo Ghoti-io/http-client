@@ -32,6 +32,7 @@
 #include <ghoti.io/http-client/macros.h>
 
 #include "h1.h"
+#include "message.h"
 
 #include <ghoti.io/cutil/allocator.h>
 #include <ghoti.io/http/buffer.h>
@@ -84,25 +85,6 @@ typedef struct H1 {
 
 static H1 * of(const GHCLI_Engine * e) {
   return e->state;
-}
-
-static GHCLI_Result result_of(GHTTP_Result r) {
-  switch (r) {
-  case GHTTP_OK:
-    return GHCLI_OK;
-  case GHTTP_ERR_OOM:
-    return GHCLI_ERR_OOM;
-  case GHTTP_ERR_INVALID:
-    return GHCLI_ERR_INVALID;
-  case GHTTP_ERR_LIMIT:
-    return GHCLI_ERR_LIMIT;
-  case GHTTP_ERR_UNSUPPORTED:
-    return GHCLI_ERR_UNSUPPORTED;
-  case GHTTP_ERR_CORRUPT:
-    return GHCLI_ERR_CORRUPT;
-  default:
-    return GHCLI_ERR_INTERNAL;
-  }
 }
 
 // ---- Output ---------------------------------------------------------------------
@@ -193,7 +175,7 @@ static void fail_http(H1 * h, GHTTP_Result r) {
   } else if (r != GHTTP_ERR_CORRUPT && r != GHTTP_ERR_UNSUPPORTED) {
     cause = GHCLI_CAUSE_INTERNAL;
   }
-  fail(h, result_of(r), cause, setting);
+  fail(h, ghcli_engine_result(r), cause, setting);
 }
 
 // The response is complete. @p rest: octets follow it that nothing asked for.
@@ -212,88 +194,10 @@ static void complete(GHCLI_Engine * e, H1 * h, int rest) {
 
 // ---- The request -------------------------------------------------------------------
 
-// The strings of an engine's request have lengths, and the codec's end with a zero.
-static GHTTP_Result with_text(const GHCLI_Allocator * a, const char * text,
-    size_t len, GHTTP_Request * q,
-    GHTTP_Result (*set)(GHTTP_Request *, const char *)) {
-  char * copy = gcu_allocator_calloc(a, len + 1, 1);
-  if (copy == NULL) {
-    return GHTTP_ERR_OOM;
-  }
-  memcpy(copy, text, len);
-  const GHTTP_Result r = set(q, copy);
-  gcu_allocator_free(a, copy);
-  return r;
-}
-
-static GHTTP_Result add_field(const GHCLI_Allocator * a, GHTTP_Headers * to,
-    const char * name, size_t name_len, const char * value, size_t value_len) {
-  if (value_len > SIZE_MAX - 2 || name_len > SIZE_MAX - 2 - value_len) {
-    return GHTTP_ERR_OOM;
-  }
-  char * copy = gcu_allocator_calloc(a, name_len + value_len + 2, 1);
-  if (copy == NULL) {
-    return GHTTP_ERR_OOM;
-  }
-  memcpy(copy, name, name_len);
-  if (value_len != 0) {
-    memcpy(copy + name_len + 1, value, value_len);
-  }
-  const GHTTP_Result r = ghttp_headers_add(to, copy, copy + name_len + 1);
-  gcu_allocator_free(a, copy);
-  return r;
-}
-
-static int method_is(const GHCLI_EngineRequest * q, const char * name) {
-  return q->method_len == strlen(name) &&
-      memcmp(q->method, name, q->method_len) == 0;
-}
-
-static GHTTP_Result fill_request(const GHCLI_Allocator * a, GHTTP_Request * to,
-    const GHCLI_EngineRequest * q, int expect) {
-  GHTTP_Headers * const fields = ghttp_request_headers(to);
-  GHTTP_Result r =
-      with_text(a, q->method, q->method_len, to, ghttp_request_set_method);
-  if (r == GHTTP_OK) {
-    r = with_text(a, q->target, q->target_len, to, ghttp_request_set_target);
-  }
-  // First, as RFC 9110 section 7.2 asks.
-  if (r == GHTTP_OK) {
-    r = add_field(a, fields, "Host", 4, q->authority, q->authority_len);
-  }
-  for (size_t i = 0; r == GHTTP_OK && i < q->field_count; i++) {
-    const GHCLI_EngineField * f = &q->fields[i];
-    r = add_field(a, fields, f->name, f->name_len, f->value, f->value_len);
-  }
-  if (r != GHTTP_OK) {
-    return r;
-  }
-  if (q->content == GHCLI_ENGINE_CONTENT_STREAMED) {
-    r = ghttp_headers_add(fields, "Transfer-Encoding", "chunked");
-  } else if (q->content == GHCLI_ENGINE_CONTENT_LENGTH || method_is(q, "POST") ||
-      method_is(q, "PUT") || method_is(q, "PATCH")) {
-    // RFC 9110 section 8.6: also a zero, where the method expects content.
-    char digits[21];
-    size_t at = sizeof digits - 1;
-    uint64_t n =
-        q->content == GHCLI_ENGINE_CONTENT_LENGTH ? q->content_length : 0;
-    digits[at] = '\0';
-    do {
-      digits[--at] = (char)('0' + (int)(n % 10));
-      n /= 10;
-    } while (n != 0);
-    r = ghttp_headers_add(fields, "Content-Length", digits + at);
-  }
-  if (r == GHTTP_OK && expect) {
-    r = ghttp_headers_add(fields, "Expect", "100-continue");
-  }
-  return r;
-}
-
 static GHCLI_Result h1_begin(GHCLI_Engine * e, GHCLI_EngineStream * s,
     const GHCLI_EngineRequest * q) {
   H1 * h = of(e);
-  if (method_is(q, "CONNECT")) {
+  if (ghcli_engine_method_is(q, "CONNECT")) {
     return GHCLI_ERR_UNSUPPORTED; // A tunnel is not an exchange.
   }
   // RFC 9112 section 6.1: no chunks to a server that may not know them.
@@ -304,7 +208,7 @@ static GHCLI_Result h1_begin(GHCLI_Engine * e, GHCLI_EngineStream * s,
   GHTTP_Request * out = NULL;
   GHTTP_Result r = ghttp_request_create(e->allocator, &out);
   if (r == GHTTP_OK) {
-    r = fill_request(e->allocator, out, q, expect);
+    r = ghcli_engine_fill(e->allocator, out, q, 1, expect);
   }
   if (r == GHTTP_OK) {
     r = ghttp_parser_expect_response_to(h->parser, ghttp_request_method(out));
@@ -315,7 +219,7 @@ static GHCLI_Result h1_begin(GHCLI_Engine * e, GHCLI_EngineStream * s,
   }
   ghttp_request_destroy(out);
   if (r != GHTTP_OK) {
-    return result_of(r);
+    return ghcli_engine_result(r);
   }
   forget(h);
   wrote(e, h, before);
@@ -385,7 +289,7 @@ static GHCLI_Result h1_send(GHCLI_Engine * e, GHCLI_EngineStream * s,
   }
   if (r != GHTTP_OK) {
     fail_http(h, r);
-    return result_of(r);
+    return ghcli_engine_result(r);
   }
   *out_taken = n;
   return GHCLI_OK;
@@ -400,8 +304,7 @@ static GHCLI_Result h1_trailers(GHCLI_Engine * e, GHCLI_EngineStream * s,
     r = ghttp_headers_create(e->allocator, &h->trailers);
   }
   for (size_t i = 0; r == GHTTP_OK && i < field_count; i++) {
-    r = add_field(e->allocator, h->trailers, fields[i].name, fields[i].name_len,
-        fields[i].value, fields[i].value_len);
+    r = ghcli_engine_add_field(e->allocator, h->trailers, &fields[i]);
   }
   if (r == GHTTP_OK) {
     if (h->send == SEND_HOLD) {
@@ -413,7 +316,7 @@ static GHCLI_Result h1_trailers(GHCLI_Engine * e, GHCLI_EngineStream * s,
   if (r != GHTTP_OK) {
     fail_http(h, r);
   }
-  return result_of(r);
+  return ghcli_engine_result(r);
 }
 
 // ---- The response ------------------------------------------------------------------
@@ -860,7 +763,7 @@ static GHCLI_Result h1_start(GHCLI_Engine * e) {
   if (r != GHTTP_OK) {
     h1_stop(e);
   }
-  return result_of(r);
+  return ghcli_engine_result(r);
 }
 
 const GHCLI_EngineOps * ghcli_engine_h1_ops(void) {

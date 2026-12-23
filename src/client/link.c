@@ -42,6 +42,7 @@
 #include <string.h>
 
 #include "../engine/h1.h"
+#include "../engine/h2.h"
 #include "link.h"
 #include "retry.h"
 
@@ -345,7 +346,7 @@ void ghcli_link_done(GHCLI_Link * l) {
 // has no such hint; servers send one, and a connection kept past it is one that fails.
 void ghcli_link_heard(GHCLI_Link * l, const GHTTP_Headers * fields) {
   uint64_t s = 0;
-  if (ghcli_keep_alive_timeout(fields, &s)) {
+  if (l->protocol != GHCLI_PROTOCOL_HTTP2 && ghcli_keep_alive_timeout(fields, &s)) {
     const uint64_t most = GHCLI_MS_MAX / 1000;
     const uint64_t ms = (s < most ? s : most) * 1000;
     (void)gnio_pool_limit_idle(l->place, ms > 2000 ? ms - 1000 : ms / 2);
@@ -361,13 +362,38 @@ static void take_conn(GHCLI_Link * l, GNIO_Conn * conn) {
   }
 }
 
+// The version that the server chose of those it was offered. Zero when it is none that may
+// be used: `tls` has refused an answer that was not offered.
+static int settle_protocol(GHCLI_Link * l, const GNIO_Conn * conn) {
+  if (l->url->scheme != GHCLI_SCHEME_HTTPS) {
+    return 1;
+  }
+  const unsigned char * name = NULL;
+  size_t len = 0;
+  const int two = gnio_conn_tls_alpn(conn, &name, &len) == GTLS_OK && len == 2 &&
+      memcmp(name, "h2", 2) == 0;
+  if (!two && l->protocol == GHCLI_PROTOCOL_HTTP2) {
+    fail(l, GHCLI_ERR_UNSUPPORTED, GHCLI_CAUSE_PROTOCOL, NULL);
+    return 0;
+  }
+  l->protocol = two ? GHCLI_PROTOCOL_HTTP2 : GHCLI_PROTOCOL_HTTP1;
+  return 1;
+}
+
 static void on_open(GNIO_Conn * conn, void * ctx) {
   GHCLI_Link * l = ctx;
   GHCLI_Client * c = l->client;
   ghcli_link_enter(l);
   take_conn(l, conn);
-  const GHCLI_Result made = ghcli_engine_create(ghcli_engine_h1_ops(), NULL,
-      &c->limits, &c->timeouts, c->alloc, ghcli_now_ms(), &l->engine);
+  if (!settle_protocol(l, conn)) {
+    close_now(l);
+    ghcli_link_leave(l);
+    return;
+  }
+  const GHCLI_Result made = ghcli_engine_create(l->protocol == GHCLI_PROTOCOL_HTTP2
+          ? ghcli_engine_h2_ops()
+          : ghcli_engine_h1_ops(),
+      NULL, &c->limits, &c->timeouts, c->alloc, ghcli_now_ms(), &l->engine);
   if (made != GHCLI_OK) {
     fail(l, made,
         made == GHCLI_ERR_OOM ? GHCLI_CAUSE_MEMORY : GHCLI_CAUSE_INTERNAL, NULL);
@@ -432,6 +458,19 @@ static void on_drain(GNIO_Conn * conn, void * ctx) {
   ghcli_link_leave(l);
 }
 
+void ghcli_link_renegotiated(GHCLI_Link * l) {
+  ghcli_link_enter(l);
+  if (l->protocol == GHCLI_PROTOCOL_HTTP2 && l->opened) {
+    fail(l, GHCLI_ERR_CORRUPT, GHCLI_CAUSE_PROTOCOL, NULL);
+  }
+  ghcli_link_leave(l);
+}
+
+static void on_tls_renegotiation(GNIO_Conn * conn, void * ctx) {
+  (void)conn;
+  ghcli_link_renegotiated(ctx);
+}
+
 // A server may give a session at any time, so one that comes after a response is kept
 // too.
 static void on_tls_session(GNIO_Conn * conn, void * ctx, GNIO_TlsSession * session) {
@@ -456,6 +495,7 @@ static void fail_tls(GHCLI_Link * l) {
       cause == GHCLI_CAUSE_MEMORY        ? GHCLI_ERR_OOM
           : cause == GHCLI_CAUSE_INTERNAL ? GHCLI_ERR_INTERNAL
           : cause == GHCLI_CAUSE_TLS      ? GHCLI_ERR_IO
+          : cause == GHCLI_CAUSE_PROTOCOL ? GHCLI_ERR_CORRUPT
                                           : GHCLI_ERR_REFUSED,
       cause, NULL);
 }
@@ -568,8 +608,9 @@ static GNIO_Result dial_url(GHCLI_Link * l, const GNIO_DialOptions * o) {
 }
 
 size_t ghcli_link_tls(
-    const GHCLI_Client * c, const GHCLI_Url * u, GNIO_DialOptions * o) {
-  const size_t number = ghcli_tls_choose(c->tls, u);
+    const GHCLI_Client * c, const GHCLI_Route * route, GNIO_DialOptions * o) {
+  const GHCLI_Url * u = route->url;
+  const size_t number = ghcli_tls_choose(c->tls, u, route->protocol);
   o->tls = ghcli_tls_endpoint(c->tls, number);
   // Given even where a name is dialed: `localhost` is dialed by its addresses.
   o->tls_host = u->host;
@@ -606,6 +647,7 @@ GNIO_Result ghcli_link_open(GHCLI_Client * c, GCU_Loop * loop,
   l->place = place;
   l->refs = 1; // the place's
   l->phase = GHCLI_PHASE_CONNECTING;
+  l->protocol = route->protocol;
   gcu_loop_op_init(&l->timer, on_timer, l);
   (void)gnio_pool_place_set_data(place, l);
   if (ghcli_url_resolve(route->url, "", 0, GHCLI_REFERENCE_STRICT, c->alloc, &l->url) !=
@@ -622,13 +664,16 @@ GNIO_Result ghcli_link_open(GHCLI_Client * c, GCU_Loop * loop,
   o.handler.on_drain = on_drain;
   o.handler.on_end = on_conn_end;
   o.handler.on_tls_session = on_tls_session;
+  o.handler.on_tls_renegotiation = on_tls_renegotiation;
   o.ctx = l;
   o.on_dialed = on_dialed;
   o.user = l;
   o.address_rule = route->rule;
   GNIO_TlsSession * session = NULL;
   if (l->url->scheme == GHCLI_SCHEME_HTTPS) {
-    l->tls_number = ghcli_link_tls(c, l->url, &o);
+    // The link's own copy of the URL, which stays while it dials.
+    const GHCLI_Route its = {l->url, route->rule, route->protocol};
+    l->tls_number = ghcli_link_tls(c, &its, &o);
     GHCLI_Sessions * all = ghcli_tls_sessions(c->tls);
     if (all != NULL) {
       session = ghcli_sessions_take(all, l->tls_number, l->url,

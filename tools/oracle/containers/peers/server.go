@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -28,7 +29,7 @@ func main() {
 		w.Header().Set("X-Content-Length", strconv.FormatInt(r.ContentLength, 10))
 		w.Write(body)
 		w.(http.Flusher).Flush()
-		w.Header().Set("X-Read", strconv.Itoa(len(body))+" "+r.Trailer.Get("X-Sum"))
+		w.Header().Set("X-Read", strings.TrimSpace(strconv.Itoa(len(body))+" "+r.Trailer.Get("X-Sum")))
 	})
 	mux.HandleFunc("/hints", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Link", "</style.css>; rel=preload")
@@ -59,6 +60,11 @@ func main() {
 		w.Header().Set("Server", runtime.Version())
 		mux.ServeHTTP(w, r)
 	})
+	go func() {
+		fmt.Fprintln(os.Stderr, http.ListenAndServeTLS(
+			"127.0.0.1:"+os.Args[2], os.Args[3], os.Args[4], named))
+		os.Exit(1)
+	}()
 	fmt.Fprintln(os.Stderr, http.ListenAndServe("127.0.0.1:"+os.Args[1], named))
 	os.Exit(1)
 }
