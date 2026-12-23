@@ -21,13 +21,17 @@ The [design](documentation/design.md) has the details, and what is left out.
 
 ## What's there today
 
-Only the parts every Ghoti.io library shares. The library has not had its first
+Mostly the parts every Ghoti.io library shares. The library has not had its first
 release, so even these can still change.
 
 - The version: `ghcli_version_string()` and `ghcli_version_number()` in
   [`http-client.h`](include/ghoti.io/http-client/http-client.h).
 - Result codes and their text: `ghcli_result_string()` in
   [`core.h`](include/ghoti.io/http-client/core.h).
+- The limits and time limits a client will have, with their defaults, in
+  [`limits.h`](include/ghoti.io/http-client/limits.h).
+- Reading, resolving and comparing `http:` and `https:` URLs, in
+  [`url.h`](include/ghoti.io/http-client/url.h).
 - A way to plug in your own memory allocator, in
   [`allocator.h`](include/ghoti.io/http-client/allocator.h).
 

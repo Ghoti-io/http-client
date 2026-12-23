@@ -1,0 +1,818 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+#
+# Copyright (C) 2026 Corey Pennycuff
+#
+# This file is part of Ghoti.io HTTP Client.
+#
+# Ghoti.io HTTP Client is free software: you can redistribute it and/or modify it
+# under the terms of the GNU Lesser General Public License version 3 as
+# published by the Free Software Foundation.
+#
+# check-defects: show that the tests turn red for each planted defect.
+#
+# A gate that has never been seen to fail is not known to be a gate. This
+# copies the tree, plants one defect in the copy by an exact textual edit,
+# builds it and runs the one test program (or the fuzz replay) written to
+# catch it, and requires that the run FAIL and that the failure name the test
+# (or the fuzz invariant) written for that defect. It first runs the unpatched
+# copy, which must pass: if the control fails, every "caught" below would only
+# be a build broken for another reason.
+#
+# The edit is checked, not assumed. A patch whose anchor text has been
+# re-wrapped or renamed matches nothing and would leave a pristine copy that
+# passes - reported as a surviving defect, which looks like a gap in the tests
+# and is a stale patch - so an anchor that does not match exactly once is its
+# own error, named as such.
+#
+# The verdict is the last thing in this file, and tools/check-defects-selftest.sh
+# (a prerequisite of `make test`) shows that a plant at the very end, and a
+# plant that fails, turn it red.
+#
+# This file is the library's plant list: each `plant` line below is one defect
+# the tests are known to catch. documentation/design.md, "Plants", says what
+# each one stands for.
+#
+# The plants run on parallel workers. Each plant gets a copy of the finished
+# control, build directory included, so no two share a file, and the copy is
+# deleted as soon as its run ends (its log is kept until the gate ends): the
+# gate holds the control and one tree per worker on disk, never one per plant.
+# The `plant` lines below only queue; the queue runs after the last of them.
+# Results are printed whole, in the order the plants are listed. A plant with no
+# result (its worker died, or its result was lost) did not run, and that is a
+# failure. With more than one worker the unpatched copy is also run again for
+# each test program, in among the plants and so under the same load: a test
+# that fails there is one that could have "caught" a defect it cannot see.
+#
+# Usage (from the library root, by `make check-defects`):
+#   tools/check-defects.sh <make> <build-dir> <exe-extension> [make arguments...]
+# The make arguments (PREFIX=..., BUILD=...) are passed to every nested make.
+#
+# Environment:
+#   GHOTI_PLANT_WORKERS   plants run at once. Default: half the CPUs this
+#                         process may use, fewer if the memory available (the
+#                         machine's, or a control group's limit) does not hold
+#                         that many at GHOTI_PLANT_WORKER_MIB each with 1 GiB
+#                         to spare; at least 1. Set 1 to run one at a time.
+#                         A cap this script cannot read, such as one enforced
+#                         by watching resident sizes, needs it set by hand.
+#   GHOTI_PLANT_WORKER_MIB  memory one worker is allowed for, default 1024.
+#   GHOTI_CHECK_JOBS      the nested makes' -j; `make check-defects` passes
+#                         the outer make's own -j. Capped at 4; a plant's
+#                         make is also held to the CPUs divided by the
+#                         workers (never below 1).
+#   GHOTI_PLANT_TIMEOUT   seconds one run (the control, or one plant) may
+#                         take; default 900. A run that takes longer is a
+#                         failure of this gate, never a pass: a plant that
+#                         makes the code hang has not been shown to turn the
+#                         tests red, and a hung control proves nothing.
+#   GHOTI_PLANT_ONLY      shell patterns, separated by spaces: only the plants
+#                         whose names match one are run, and the gate says how many it skipped.
+#                         For trying new plants; the gate is the full list.
+#                         A pattern that matches no plant is an error.
+
+set -u
+
+MAKE_CMD="${1:?usage: check-defects.sh <make> <build-dir> <exe-ext> [make args]}"
+BUILD_DIR="${2:?usage: check-defects.sh <make> <build-dir> <exe-ext> [make args]}"
+EXE="${3?usage: check-defects.sh <make> <build-dir> <exe-ext> [make args]}"
+shift 3
+JOBS=${GHOTI_CHECK_JOBS:-1}
+case $JOBS in
+  ''|*[!0-9]*) JOBS=1 ;;
+esac
+[ "$JOBS" -gt 4 ] && JOBS=4
+[ "$JOBS" -lt 1 ] && JOBS=1
+# Kept in a variable: inside a function "$@" is the function's own arguments.
+EXTRA="$*"
+LIMIT=${GHOTI_PLANT_TIMEOUT:-900}
+
+# Run a command with the time limit, where the platform has `timeout`; exit
+# status 124 means it was stopped at the limit.
+bounded() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 10 "$LIMIT" "$@"
+  else
+    "$@"
+  fi
+}
+
+# The CPUs this process may use: its affinity, cut to a control group's quota.
+cpu_count() {
+  n=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+  if [ -r /sys/fs/cgroup/cpu.max ]; then
+    read -r quota period < /sys/fs/cgroup/cpu.max
+    case $quota in
+      ''|*[!0-9]*) ;;
+      *) q=$((quota / period)); [ "$q" -lt "$n" ] && n=$q ;;
+    esac
+  fi
+  [ "$n" -ge 1 ] || n=1
+  echo "$n"
+}
+
+# MiB that can still be allocated: the machine's MemAvailable, or less if a
+# control group above this process has less room (its limit, less what it
+# holds that cannot be reclaimed). Prints 0 when neither can be read.
+available_mib() {
+  have=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)
+  have=${have:-0}
+  group=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)
+  dir="/sys/fs/cgroup${group%/}"
+  while :; do
+    if [ -r "$dir/memory.max" ]; then
+      limit=$(cat "$dir/memory.max")
+      if [ "$limit" != max ]; then
+        used=$(cat "$dir/memory.current")
+        idle=$(awk '$1 == "inactive_file" { print $2 }' "$dir/memory.stat")
+        room=$(( (limit - used + ${idle:-0}) / 1048576 ))
+        [ "$room" -lt "$have" ] && have=$room
+      fi
+    fi
+    [ "$dir" = /sys/fs/cgroup ] && break
+    dir=${dir%/*}
+    case $dir in /sys/fs/cgroup*) ;; *) break ;; esac
+  done
+  echo "$have"
+}
+
+CPUS=$(cpu_count)
+WORKERS=${GHOTI_PLANT_WORKERS:-}
+if [ -z "$WORKERS" ]; then
+  per=${GHOTI_PLANT_WORKER_MIB:-1024}
+  case $per in
+    ''|*[!0-9]*|0*)
+      printf 'check-defects: GHOTI_PLANT_WORKER_MIB is not a positive number: %s\n' "$per" >&2
+      exit 2 ;;
+  esac
+  WORKERS=$((CPUS / 2))
+  fit=$(( ($(available_mib) - 1024) / per ))
+  [ "$fit" -lt "$WORKERS" ] && WORKERS=$fit
+  [ "$WORKERS" -ge 1 ] || WORKERS=1
+fi
+case $WORKERS in
+  ''|*[!0-9]*|0*)
+    printf 'check-defects: GHOTI_PLANT_WORKERS is not a positive number: %s\n' "$WORKERS" >&2
+    exit 2 ;;
+esac
+# The control runs alone, so it is not held to a worker's share.
+CARGS="-j$JOBS $EXTRA"
+share=$((CPUS / WORKERS))
+[ "$share" -ge 1 ] || share=1
+[ "$JOBS" -gt "$share" ] && JOBS=$share
+MARGS="-j$JOBS $EXTRA"
+
+# The parent make's flags (a jobserver whose descriptors this shell does not
+# have, -j, variable overrides) would only confuse the nested makes; what they
+# need is passed in MARGS.
+unset MAKEFLAGS MFLAGS
+
+ROOT=$(pwd)
+SCRATCH="$ROOT/build/defects"
+rm -rf "$SCRATCH"
+mkdir -p "$SCRATCH"
+trap 'rm -rf "$SCRATCH"' EXIT
+
+# A copy of everything the build reads, and NOT of the build tree: this gate
+# runs as a prerequisite of `make test`, so under -j the original tree can be
+# half written while it is copied. The control builds from nothing in its own
+# directory, and each defect copies the finished control.
+copy_tree() {
+  dest=$1
+  mkdir -p "$dest"
+  for d in src include tests tools pkgconfig documentation examples; do
+    [ -e "$ROOT/$d" ] && cp -a "$ROOT/$d" "$dest/"
+  done
+  cp -a "$ROOT/Makefile" "$ROOT/Doxyfile" "$dest/"
+}
+
+fail=0
+
+copy_tree "$SCRATCH/control"
+if ! ( cd "$SCRATCH/control" && bounded "$MAKE_CMD" --no-print-directory test TEST_GATES= $CARGS \
+    && bounded "$MAKE_CMD" --no-print-directory fuzz-replay $CARGS ) \
+    > "$SCRATCH/control.log" 2>&1; then
+  printf 'check-defects: the CONTROL (unpatched) copy fails its own tests (or\n' >&2
+  printf 'passed the %ss limit), so no\n' "$LIMIT" >&2
+  printf 'result below would mean anything. Its log:\n' >&2
+  tail -40 "$SCRATCH/control.log" >&2
+  exit 1
+fi
+printf 'check-defects: control passes\n'
+
+# plant <name> <file> <program> <expected failure> <old> <new> [<old> <new>]...
+#
+# Each <old> must occur exactly once in <file> when its edit is applied; the
+# edits are applied in order, so one plant can add a field and use it.
+#
+# <program> is a unit-test executable, whose <expected failure> is the name of
+# the test that must fail, or `fuzz-replay`, whose <expected failure> is the
+# invariant message the fuzz harness prints before it aborts. Only that one
+# program is run: `make test` stops at the first executable that fails, so a
+# defect that breaks an earlier one as well would otherwise never reach the
+# test named for it.
+#
+# An <expected failure> of the form `Suite.Test @ tag` names one assertion:
+# the defect is caught only if the run prints `[check: tag]`, which that
+# assertion, and no other, carries in its failure message. A test can fail
+# at a precondition, or together with others for a reason that has nothing
+# to do with the defect; naming the assertion rules that out. It also holds
+# when the defect then crashes the program, which prints no FAILED line
+# (the tests' allocator poisons freed memory, so a read after free faults).
+QUEUE="$SCRATCH/.queue"
+mkdir "$QUEUE"
+queued=0
+controlled=''
+skipped=0
+total=0
+caught=0
+failed_plants=0
+plant() {
+  name=$1 file=$2 exe=$3 expect=$4
+  shift 4
+  total=$((total + 1))
+  if [ -n "${GHOTI_PLANT_ONLY:-}" ]; then
+    wanted=0
+    n_only=0
+    for only in $GHOTI_PLANT_ONLY; do
+      n_only=$((n_only + 1))
+      # shellcheck disable=SC2254
+      case $name in
+        $only) wanted=1; : > "$QUEUE/only.$n_only" ;;
+      esac
+    done
+    if [ $wanted -eq 0 ]; then
+      skipped=$((skipped + 1))
+      return
+    fi
+  fi
+  case $expect in
+    *" @ "*)
+      tag="[check: ${expect#* @ }]"
+      uses=$(cat "$ROOT"/tests/*.h "$ROOT"/tests/unit/*.cpp | grep -F -c -- "$tag")
+      if [ "$uses" -ne 1 ]; then
+        printf 'check-defects: %s: %s is in the tests %s times, not once, so a match would not name one assertion\n' \
+          "$name" "$tag" "$uses" >&2
+        failed_plants=$((failed_plants + 1)); fail=1
+        return
+      fi
+      ;;
+  esac
+  # A plant's tree and log carry its name, and two can be on the go at once.
+  if [ -e "$QUEUE/name.$name" ]; then
+    printf 'check-defects: %s: two plants have this name\n' "$name" >&2
+    failed_plants=$((failed_plants + 1)); fail=1
+    return
+  fi
+  : > "$QUEUE/name.$name"
+  # With several workers, the unpatched copy also runs each test program
+  # once, just ahead of the first plant that needs it.
+  if [ "$WORKERS" -gt 1 ]; then
+    case " $controlled " in
+      *" $exe "*) ;;
+      *)
+        controlled="$controlled $exe"
+        enqueue "control-load-$exe" "" "$exe" ""
+        ;;
+    esac
+  fi
+  enqueue "$name" "$file" "$exe" "$expect" "$@"
+}
+
+# enqueue <name> <file> <program> <expected failure> [<old> <new>]...
+# Each edit goes to a file of its own, byte for byte.
+enqueue() {
+  queued=$((queued + 1))
+  q="$QUEUE/$queued"
+  mkdir "$q"
+  printf '%s\n' "$1" "$2" "$3" "$4" > "$q/meta"
+  shift 4
+  edits=0
+  for edit in "$@"; do
+    edits=$((edits + 1))
+    printf '%s' "$edit" > "$q/edit.$edits"
+  done
+  echo "$edits" >> "$q/meta"
+}
+
+# Run queued item $1 in a tree of its own. Status 0: the plant was caught (or
+# the unpatched copy passed); 1: anything else, said on stderr.
+run_one() {
+  { IFS= read -r name; IFS= read -r file; IFS= read -r exe
+    IFS= read -r expect; IFS= read -r edits; } < "$QUEUE/$1/meta"
+  dir="$SCRATCH/$name"
+  cp -a "$SCRATCH/control" "$dir"
+  if [ -n "$file" ]; then
+    python3 - "$dir/$file" "$QUEUE/$1" "$edits" <<'PY'
+import sys
+path, queued, count = sys.argv[1], sys.argv[2], int(sys.argv[3])
+if not count or count % 2:
+    sys.stderr.write("edits come in <old> <new> pairs\n")
+    sys.exit(3)
+edits = [open("%s/edit.%d" % (queued, n), newline="").read()
+         for n in range(1, count + 1)]
+text = open(path).read()
+for old, new in zip(edits[0::2], edits[1::2]):
+    if text.count(old) != 1:
+        sys.stderr.write("anchor matched %d times in %s\n" % (text.count(old), path))
+        sys.exit(3)
+    text = text.replace(old, new)
+open(path, "w").write(text)
+PY
+    rc=$?
+    if [ $rc -ne 0 ]; then
+      printf 'check-defects: %s: THE PATCH DID NOT APPLY (stale anchor), nothing was tested\n' "$name" >&2
+      rm -rf "$dir"
+      return 1
+    fi
+    if cmp -s "$ROOT/$file" "$dir/$file"; then
+      printf 'check-defects: %s: the patched file equals the original\n' "$name" >&2
+      rm -rf "$dir"
+      return 1
+    fi
+    # A fresh timestamp, so that make rebuilds the object whatever the clock.
+    touch "$dir/$file"
+  fi
+  if [ "$exe" = fuzz-replay ]; then
+    ( cd "$dir" && bounded "$MAKE_CMD" --no-print-directory fuzz-replay $MARGS ) > "$dir.log" 2>&1
+    rc=$?
+    pattern="invariant: $expect"
+  else
+    ( cd "$dir" && bounded "$MAKE_CMD" --no-print-directory test TEST_GATES= \
+        TEST_EXECUTABLES="$BUILD_DIR/apps/$exe$EXE" $MARGS ) > "$dir.log" 2>&1
+    rc=$?
+    case $expect in
+      *" @ "*) pattern="\[check: ${expect#* @ }\]" ;;
+      *) pattern="FAILED.*$expect" ;;
+    esac
+  fi
+  ok=1
+  if [ -z "$file" ]; then
+    if [ $rc -eq 0 ]; then
+      printf 'check-defects: control under load: %s passes\n' "$exe"
+      ok=0
+    else
+      printf '\033[0;31mcheck-defects: control under load: %s fails with no defect planted (exit %s), so what it "catches" proves nothing\033[0m\n' \
+        "$exe" "$rc" >&2
+      tail -40 "$dir.log" >&2
+    fi
+  elif [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+    printf '\033[0;31mcheck-defects: %s: %s did not finish in %ss; a hang is not a caught defect\033[0m\n' \
+      "$name" "$exe" "$LIMIT" >&2
+  elif [ $rc -eq 0 ]; then
+    printf '\033[0;31mcheck-defects: %s: %s PASSED with the defect planted\033[0m\n' "$name" "$exe" >&2
+  elif grep -q -- "$pattern" "$dir.log"; then
+    ok=0
+    # What the plant made fail, so a plant caught only by a test's
+    # precondition, or by a whole family of tests at once, shows here.
+    if [ "$exe" = fuzz-replay ]; then
+      printf 'check-defects: %s: caught by %s\n' "$name" "$expect"
+    else
+      failed=$(grep -o '^\[  FAILED  \] [A-Za-z0-9_/]*\.[A-Za-z0-9_/]*' "$dir.log" |
+        sort -u | wc -l | tr -d ' ')
+      first=$(grep -m1 -o '[A-Za-z0-9_./-]*:[0-9]*: Failure' "$dir.log" |
+        sed 's/: Failure$//')
+      printf 'check-defects: %s: caught by %s (%s tests failed; first failure at %s)\n' \
+        "$name" "$expect" "$failed" "${first:-none, the program ended}"
+    fi
+  else
+    printf '\033[0;31mcheck-defects: %s: the run failed, but not in %s - read %s\033[0m\n' \
+      "$name" "$expect" "$dir.log" >&2
+    tail -20 "$dir.log" >&2
+  fi
+  rm -rf "$dir"
+  return $ok
+}
+
+# A worker takes queued items until none is left unclaimed; mkdir makes the
+# claim, so that each item goes to one worker. Its output is kept whole, and
+# the status file, renamed into place last, is what says the item ran.
+worker() {
+  exec < /dev/null
+  item=0
+  while [ "$item" -lt "$queued" ] && [ ! -e "$QUEUE/stop" ]; do
+    item=$((item + 1))
+    [ -d "$QUEUE/$item/claim" ] && continue
+    mkdir "$QUEUE/$item/claim" 2>/dev/null || continue
+    run_one "$item" > "$QUEUE/$item/out" 2> "$QUEUE/$item/err"
+    echo $? > "$QUEUE/$item/status.new"
+    mv "$QUEUE/$item/status.new" "$QUEUE/$item/status"
+  done
+}
+
+# Print item $1's output and count its result.
+collect() {
+  { IFS= read -r name; IFS= read -r file; } < "$QUEUE/$1/meta"
+  verdict=lost
+  if [ -f "$QUEUE/$1/status" ]; then
+    cat "$QUEUE/$1/out"
+    cat "$QUEUE/$1/err" >&2
+    read -r verdict < "$QUEUE/$1/status"
+  else
+    printf '\033[0;31mcheck-defects: %s: DID NOT RUN: there is no result (its worker was lost, or never reached it)\033[0m\n' \
+      "$name" >&2
+  fi
+  if [ -z "$file" ]; then
+    [ "$verdict" = 0 ] || fail=1
+  elif [ "$verdict" = 0 ]; then
+    caught=$((caught + 1))
+  else
+    failed_plants=$((failed_plants + 1)); fail=1
+  fi
+}
+
+run_queued() {
+  [ "$queued" -gt 0 ] || return 0
+  # The control's programs would come along in every copy. One whose path did
+  # not match make's rule exactly would be taken as already built and the OLD
+  # program run against nothing patched: a green run that planted nothing. So
+  # they are removed, and a path that cannot be built is an error.
+  rm -rf "$SCRATCH/control/$BUILD_DIR"/apps/test* "$SCRATCH/control/$BUILD_DIR"/apps/*.a \
+    "$SCRATCH/control/$BUILD_DIR"/apps/*.so* "$SCRATCH/control/$BUILD_DIR"/apps/fuzz
+  printf 'check-defects: %s plants on %s workers, make -j%s each\n' \
+    "$((total - skipped))" "$WORKERS" "$JOBS"
+  # An interrupted gate lets each worker finish the plant it is on.
+  trap 'touch "$QUEUE/stop"; wait; exit 130' INT TERM HUP
+  pids=''
+  w=0
+  while [ "$w" -lt "$WORKERS" ]; do
+    w=$((w + 1))
+    ( ( worker ); echo $? > "$QUEUE/exit.$w" ) &
+    pids="$pids $w:$!"
+  done
+  next=1
+  while [ "$next" -le "$queued" ]; do
+    if [ -f "$QUEUE/$next/status" ]; then
+      collect "$next"
+      next=$((next + 1))
+      continue
+    fi
+    alive=0
+    for p in $pids; do
+      [ -f "$QUEUE/exit.${p%:*}" ] && continue
+      kill -0 "${p#*:}" 2>/dev/null && alive=1
+    done
+    [ $alive -eq 1 ] || break
+    sleep 1
+  done
+  wait
+  # No worker is left: what has no result now did not run.
+  while [ "$next" -le "$queued" ]; do
+    collect "$next"
+    next=$((next + 1))
+  done
+  w=0
+  while [ "$w" -lt "$WORKERS" ]; do
+    w=$((w + 1))
+    status=none
+    [ -f "$QUEUE/exit.$w" ] && read -r status < "$QUEUE/exit.$w"
+    if [ "$status" != 0 ]; then
+      printf '\033[0;31mcheck-defects: worker %s was lost (exit status %s)\033[0m\n' "$w" "$status" >&2
+      fail=1
+    fi
+  done
+  trap - INT TERM HUP
+}
+
+# ---- The settings --------------------------------------------------------------
+
+# A zero taken as no limit.
+plant settings-zero-taken src/core/settings.c testSettings \
+  'Settings.EachFieldOutOfItsRangeIsNamed @ settings-zero' \
+    '  return value >= least && value <= most;' \
+    '  return (value == 0 || value >= least) && value <= most;'
+
+# The least of a range not asked.
+plant settings-least-dropped src/core/settings.c testSettings \
+  'Settings.EachFieldOutOfItsRangeIsNamed @ settings-least' \
+    '  return value >= least && value <= most;' \
+    '  return value != 0 && least != 0 && value <= most;'
+
+# The most of a range not asked.
+plant settings-most-dropped src/core/settings.c testSettings \
+  'Settings.EachFieldOutOfItsRangeIsNamed @ settings-most' \
+    '  return value >= least && value <= most;' \
+    '  return value >= least && most != 0;'
+
+# No limit taken for a field that needs one.
+plant settings-all-unlimited src/core/settings.c testSettings \
+  'Settings.EachFieldOutOfItsRangeIsNamed @ settings-unlimited' \
+    '    return unlimited;' \
+    '    return unlimited | 1;'
+
+# A field left unset by the defaults.
+plant settings-default-short src/core/settings.c testSettings \
+  'Settings.TheDefaultsAreTheStatedOnesAndAreAccepted @ settings-default' \
+    '#define SET(i, field, value, least, most, unlimited) into->field = (value);' \
+    '#define SET(i, field, value, least, most, unlimited) into->field = (i) == 2 ? 1u : (value);'
+
+# More connections to one place than in all.
+plant settings-key-unbounded src/core/settings.c testSettings \
+  'Settings.ALimitAboveTheOneItIsPartOfIsRefused @ settings-key' \
+    'from->max_connections_per_key > from->max_connections)' \
+    'from->max_connections_per_key > from->max_connections + 1)'
+
+# A head that the memory cannot hold.
+plant settings-head-unbounded src/core/settings.c testSettings \
+  'Settings.ALimitAboveTheOneItIsPartOfIsRefused @ settings-head' \
+    'from->max_response_head_bytes > from->max_memory_bytes)' \
+    'from->max_response_head_bytes > from->max_memory_bytes + 1)'
+
+# A window that the memory cannot hold.
+plant settings-stream-unbounded src/core/settings.c testSettings \
+  'Settings.ALimitAboveTheOneItIsPartOfIsRefused @ settings-stream' \
+    'from->max_stream_buffered_bytes > from->max_memory_bytes)' \
+    'from->max_stream_buffered_bytes > from->max_memory_bytes + 1)'
+
+# A connection kept idle past its life.
+plant settings-idle-unbounded src/core/settings.c testSettings \
+  'Settings.ALimitAboveTheOneItIsPartOfIsRefused @ settings-idle' \
+    'from->pool_idle_ms > from->connection_life_ms)' \
+    'from->pool_idle_ms > from->connection_life_ms + 1)'
+
+# ---- URLs --------------------------------------------------------------------
+
+# User information skipped instead of refused.
+plant url-userinfo-taken src/url/url.c testUrl \
+  'Url.UserInformationIsRefused @ url-userinfo' \
+    '    host = take(&text, find(text, ":"));' \
+    '    const size_t user = find(text, "@");
+    if (user < text.n) {
+      (void)take(&text, user + 1);
+    }
+    host = take(&text, find(text, ":"));'
+
+# 127.1 taken as a name.
+plant url-number-is-a-name src/url/url.c testUrl \
+  'Url.HostsThatAreAddresses @ url-number-host' \
+    '  if (!ends_in_a_number(out->host, out->host_len)) {' \
+    '  if (!ends_in_a_number(out->host, out->host_len) || is_plain_ipv4(out->host)) {'
+
+# A percent sign let into a host.
+plant url-host-escape src/url/url.c testUrl \
+  'Url.HostNames @ url-host-octets' \
+    'c != '\''-'\'' && c != '\''_'\'') {
+      return GHCLI_ERR_INVALID;' \
+    'c != '\''-'\'' && c != '\''_'\'' && c != '\''%'\'') {
+      return GHCLI_ERR_INVALID;'
+
+# A label of 64 octets.
+plant url-label-unbounded src/url/url.c testUrl \
+  'Url.HostNames @ url-label' \
+    '    if (++label > LABEL_MAX_OCTETS) {' \
+    '    if (++label > LABEL_MAX_OCTETS + 1) {'
+
+# A name of 254 octets.
+plant url-name-unbounded src/url/url.c testUrl \
+  'Url.HostNames @ url-name' \
+    '  if (host.n - dot > NAME_MAX_OCTETS) {' \
+    '  if (host.n > NAME_MAX_OCTETS + 1 + 0 * dot) {'
+
+# A name that is not ASCII passed on.
+plant url-host-not-ascii src/url/url.c testUrl \
+  'Url.HostNames @ url-host-ascii' \
+    '      return GHCLI_ERR_UNSUPPORTED;
+    }
+    if (c ==' \
+    '      label++;
+      continue;
+    }
+    if (c =='
+
+# The case of a host kept.
+plant url-host-case src/url/url.c testUrl \
+  'Url.ItsPartsAreRead @ url-lowercase' \
+    '    out->host[i] = lower(host.s[i]);' \
+    '    out->host[i] = host.s[i];'
+
+# An address kept as it was spelled.
+plant url-ipv6-as-written src/url/url.c testUrl \
+  'Url.HostsThatAreAddresses @ url-ipv6-form' \
+    '  if (kind == GHCLI_HOST_IPV6) {
+    // One' \
+    '  if (kind == GHCLI_HOST_IPV6 && out->host_len == 0) {
+    // One'
+
+# An address read up to a zero in it.
+plant url-ipv6-cut-at-zero src/url/url.c testUrl \
+  'Url.HostsThatAreAddresses @ url-ipv6-zero' \
+    '    if (memchr(out->host, '\''\0'\'', out->host_len) != NULL) {' \
+    '    if (memchr(out->host, '\''\0'\'', 1) != NULL) {'
+
+# An IPv6 address written without brackets.
+plant url-no-brackets src/url/url.c testUrl \
+  'Url.HostsThatAreAddresses @ url-brackets' \
+    '  const int brackets = u->host_kind == GHCLI_HOST_IPV6;' \
+    '  const int brackets = u->host_kind == GHCLI_HOST_IPV4;'
+
+# The wrong port for a scheme.
+plant url-https-port-80 src/url/url.c testUrl \
+  'Url.WhatIsNotWrittenIsMissingAndWhatIsEmptyIsNot @ url-https-port' \
+    '  return scheme == GHCLI_SCHEME_HTTPS ? 443 : 80;' \
+    '  return scheme == GHCLI_SCHEME_HTTPS ? 80 : 80;'
+
+# The scheme's own port written.
+plant url-port-always-written src/url/url.c testUrl \
+  'Url.Ports @ url-port' \
+    '  if (u->port != default_port(u->scheme)) {' \
+    '  if (u->port != 0) {'
+
+# A port past 65535 taken for its low bits.
+plant url-port-wraps src/url/url.c testUrl \
+  'Url.Ports @ url-port-range' \
+    '    if (port > UINT16_MAX) {' \
+    '    if (port > UINT32_MAX / 20u) {'
+
+# Port 0.
+plant url-port-zero src/url/url.c testUrl \
+  'Url.Ports @ url-port-range' \
+    '    if (port == 0) {' \
+    '    if (port == 0 && text.n > 3) {'
+
+# A backslash in a path.
+plant url-octets-unchecked src/url/url.c testUrl \
+  'Url.OctetsThatAreNotAllowedAreRefused @ url-octets' \
+    '"-._~!$&'\''()*+,;=:@/"' \
+    '"-._~!$&'\''()*+,;=:@/\\"'
+
+# A percent sign with one hex digit after it.
+plant url-percent-unchecked src/url/url.c testUrl \
+  'Url.OctetsThatAreNotAllowedAreRefused @ url-percent' \
+    '!is_hex(t.s[i + 1]) || !is_hex(t.s[i + 2])' \
+    '!is_hex(t.s[i + 1])'
+
+# A dot segment kept.
+plant url-dots-kept src/url/url.c testUrl \
+  'Url.DotSegmentsAreRemoved @ url-dots' \
+    '    if (k == 1 || k == 2) {' \
+    '    if (k == 2) {'
+
+# An encoded dot segment kept.
+plant url-encoded-dots-kept src/url/url.c testUrl \
+  'Url.DotSegmentsAreRemoved @ url-dots' \
+    '        lower(s[i + 2]) == '\''e'\'') {' \
+    '        s[i + 2] == '\''e'\'') {'
+
+# The query of the base lost.
+plant url-resolve-query-lost src/url/url.c testUrl \
+  'Url.ResolvesTheExamplesOfTheRfc @ url-resolve' \
+    '    if (parts.query.s == NULL) {' \
+    '    if (parts.query.s != NULL) {'
+
+# A reference put after the base's last segment.
+plant url-resolve-in-file src/url/url.c testUrl \
+  'Url.ResolvesTheExamplesOfTheRfc @ url-resolve' \
+    '    before = (Text){base->path, n};' \
+    '    before = (Text){base->path, base->path_len + 0 * n};'
+
+# The base's port given to another host.
+plant url-base-port-kept src/url/url.c testUrl \
+  'Url.WhatAReferenceKeepsOfItsBase @ url-base-port' \
+    '    return make_own(scheme, &parts, lenient, allocator, out_url);' \
+    '    const GHCLI_Result r = make_own(scheme, &parts, lenient, allocator, out_url);
+    if (r == GHCLI_OK && parts.scheme.s == NULL) {
+      (*out_url)->port = base->port;
+    }
+    return r;'
+
+# The base's fragment kept.
+plant url-base-fragment-kept src/url/url.c testUrl \
+  'Url.WhatAReferenceKeepsOfItsBase @ url-base-fragment' \
+    '  if (parts.path.n == 0) {
+    before' \
+    '  if (parts.fragment.s == NULL && base->fragment != NULL) {
+    parts.fragment = (Text){base->fragment, base->fragment_len};
+  }
+  if (parts.path.n == 0) {
+    before'
+
+# A Location with a space refused.
+plant url-location-strict src/url/url.c testUrl \
+  'Url.ALocationMayHaveSpacesAndOctetsThatAreNotAscii @ url-lenient' \
+    '      if (!lenient || (u != '\'' '\'' && u < 0x80)) {' \
+    '      if (!lenient || u < 0x80) {'
+
+# A space encoded where it is to be refused.
+plant url-always-lenient src/url/url.c testUrl \
+  'Url.ALocationMayHaveSpacesAndOctetsThatAreNotAscii @ url-strict' \
+    '      if (!lenient || (u != '\'' '\'' && u < 0x80)) {' \
+    '      if (u != '\'' '\'' && u < 0x80 + 0 * lenient) {'
+
+# Every octet of a Location encoded.
+plant url-location-any-octet src/url/url.c testUrl \
+  'Url.ALocationMayHaveSpacesAndOctetsThatAreNotAscii @ url-lenient-only' \
+    '      if (!lenient || (u != '\'' '\'' && u < 0x80)) {' \
+    '      if (!lenient) {'
+
+# Origins compared without the scheme.
+plant url-origin-any-scheme src/url/url.c testUrl \
+  'Url.OriginsAreSchemeHostAndPort @ url-origin-scheme' \
+    'a->scheme == b->scheme &&' \
+    '1 &&'
+
+# Origins compared without the port.
+plant url-origin-any-port src/url/url.c testUrl \
+  'Url.OriginsAreSchemeHostAndPort @ url-origin-port' \
+    '      a->port == b->port && a->host_kind' \
+    '      a->host_kind'
+
+# Origins compared by the length of the host.
+plant url-origin-any-host src/url/url.c testUrl \
+  'Url.OriginsAreSchemeHostAndPort @ url-origin-host' \
+    'memcmp(a->host, b->host, a->host_len) == 0;' \
+    'a->host[0] != 0;'
+
+# The query left in a report.
+plant url-report-with-query src/url/url.c testUrl \
+  'Url.WritingLeavesOutWhatIsAskedAndNeverCutsShort @ url-no-query' \
+    '(without & GHCLI_URL_NO_QUERY) == 0' \
+    '(without & GHCLI_URL_NO_FRAGMENT) == 0'
+
+# Part of a URL given as the whole.
+plant url-write-cut-short src/url/url.c testUrl \
+  'Url.WritingLeavesOutWhatIsAskedAndNeverCutsShort @ url-write-cut' \
+    '    o->at[fits ? o->len : 0]' \
+    '    o->at[fits ? o->len : o->size - 1]'
+
+# A URL one octet too long.
+plant url-length-unbounded src/url/url.c testUrl \
+  'Url.HowLongItMayBe @ url-long' \
+    '  if (len > GHCLI_URL_MAX) {
+    return GHCLI_ERR_LIMIT;
+  }
+  Parts parts;
+  if (!split((Text){text, len}' \
+    '  Parts parts;
+  if (!split((Text){text, len}'
+
+# A URL that encoding made too long.
+plant url-encoded-length-unbounded src/url/url.c testUrl \
+  'Url.HowLongItMayBe @ url-long-encoded' \
+    '      whole > GHCLI_URL_MAX) {' \
+    '      whole > 3 * GHCLI_URL_MAX) {'
+
+# A refused URL left allocated.
+plant url-refused-leaks src/url/url.c testUrl \
+  'Url.ArgumentsThatAreWrongAndMemoryThatRunsOut @ url-leak' \
+    'invalid:
+  ghcli_url_free(u);' \
+    'invalid:'
+
+# ---- Run what was queued above ---------------------------------------------------
+
+run_queued
+
+# ---- The verdict: the last thing in this file ------------------------------------
+#
+# EVERY `plant` LINE BELONGS ABOVE THIS BLOCK. This is the only place `fail`
+# is read, and it ends the script with `exit`: a plant written below it never
+# runs, and the count below, which is of the `plant` lines in this file against
+# the plants that ran, turns the gate red for it. "No red line in the log" and "the exit status" are two different
+# readings, and this block exists so that the second is the gate.
+# A tag in the tests must have a plant: a tag is a promise that the test is
+# seen to fail, and one nobody planted is a test never seen to.
+untagged=''
+for f in tests/unit/test_*.cpp tests/*.h; do
+  [ -f "$f" ] || continue
+  for tag in $(grep -o '\[check: [A-Za-z0-9_-]*\]' "$f" | sed 's/^\[check: //; s/\]$//' | sort -u); do
+    grep -q " @ $tag'" "$0" || untagged="$untagged $f:$tag"
+  done
+done
+if [ -n "$untagged" ]; then
+  printf 'check-defects: tags with no plant:%s\n' "$untagged" >&2
+  fail=1
+fi
+n_only=0
+for only in ${GHOTI_PLANT_ONLY:-}; do
+  n_only=$((n_only + 1))
+  if [ ! -e "$QUEUE/only.$n_only" ]; then
+    printf 'check-defects: GHOTI_PLANT_ONLY: %s matches no plant\n' "$only" >&2
+    fail=1
+  fi
+done
+expected=$(grep -c '^plant ' "$0")
+if [ "$total" -ne "$expected" ]; then
+  printf 'check-defects: %s plant lines in %s, %s of them run: a plant below the verdict, or one that did not run\n' \
+    "$expected" "$0" "$total" >&2
+  fail=1
+fi
+if [ $((caught + skipped + failed_plants)) -ne "$total" ]; then
+  printf 'check-defects: %s plants run, %s caught, %s skipped, %s failed: the counts do not add up\n' \
+    "$total" "$caught" "$skipped" "$failed_plants" >&2
+  fail=1
+fi
+if [ $fail -ne 0 ]; then
+  printf '\033[0;31mcheck-defects: FAILED (%s plants, %s caught, %s failed)\033[0m\n' \
+    "$total" "$caught" "$failed_plants" >&2
+  exit 1
+fi
+printf 'check-defects: %s plants run, %s caught by their named test\n' \
+  "$((total - skipped))" "$caught"
+if [ $skipped -gt 0 ]; then
+  printf 'check-defects: a partial run, not the gate: %d plants skipped by GHOTI_PLANT_ONLY\n' \
+    "$skipped"
+  exit 0
+fi
+printf '\033[0;32mEvery planted defect turns the tests red.\033[0m\n'
+exit 0

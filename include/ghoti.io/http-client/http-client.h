@@ -32,5 +32,7 @@
 #include <ghoti.io/http-client/allocator.h>
 #include <ghoti.io/http-client/core.h>
 #include <ghoti.io/http-client/libver.h>
+#include <ghoti.io/http-client/limits.h>
+#include <ghoti.io/http-client/url.h>
 
 #endif // GHOTI_IO_GHCLI_HTTP_CLIENT_H

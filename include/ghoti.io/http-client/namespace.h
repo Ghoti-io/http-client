@@ -40,11 +40,28 @@
 
 /* Public types. GCU_* names are cutil's, and cutil has already renamed them. */
 #define GHCLI_Allocator GHOTIIO_HTTP_CLIENT(GHCLI_Allocator)
+#define GHCLI_HostKind GHOTIIO_HTTP_CLIENT(GHCLI_HostKind)
+#define GHCLI_Limits GHOTIIO_HTTP_CLIENT(GHCLI_Limits)
+#define GHCLI_ReferenceMode GHOTIIO_HTTP_CLIENT(GHCLI_ReferenceMode)
 #define GHCLI_Result GHOTIIO_HTTP_CLIENT(GHCLI_Result)
+#define GHCLI_Scheme GHOTIIO_HTTP_CLIENT(GHCLI_Scheme)
+#define GHCLI_Timeouts GHOTIIO_HTTP_CLIENT(GHCLI_Timeouts)
+#define GHCLI_Url GHOTIIO_HTTP_CLIENT(GHCLI_Url)
+#define GHCLI_UrlPart GHOTIIO_HTTP_CLIENT(GHCLI_UrlPart)
 
 /* Public functions. */
 #define ghcli_allocator_default GHOTIIO_HTTP_CLIENT(ghcli_allocator_default)
+#define ghcli_limits_default GHOTIIO_HTTP_CLIENT(ghcli_limits_default)
+#define ghcli_limits_validate GHOTIIO_HTTP_CLIENT(ghcli_limits_validate)
 #define ghcli_result_string GHOTIIO_HTTP_CLIENT(ghcli_result_string)
+#define ghcli_timeouts_default GHOTIIO_HTTP_CLIENT(ghcli_timeouts_default)
+#define ghcli_timeouts_validate GHOTIIO_HTTP_CLIENT(ghcli_timeouts_validate)
+#define ghcli_url_free GHOTIIO_HTTP_CLIENT(ghcli_url_free)
+#define ghcli_url_origin_equal GHOTIIO_HTTP_CLIENT(ghcli_url_origin_equal)
+#define ghcli_url_parse GHOTIIO_HTTP_CLIENT(ghcli_url_parse)
+#define ghcli_url_resolve GHOTIIO_HTTP_CLIENT(ghcli_url_resolve)
+#define ghcli_url_write GHOTIIO_HTTP_CLIENT(ghcli_url_write)
+#define ghcli_url_write_host GHOTIIO_HTTP_CLIENT(ghcli_url_write_host)
 #define ghcli_version_number GHOTIIO_HTTP_CLIENT(ghcli_version_number)
 #define ghcli_version_string GHOTIIO_HTTP_CLIENT(ghcli_version_string)
 
