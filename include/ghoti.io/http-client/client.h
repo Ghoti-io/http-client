@@ -34,6 +34,7 @@
 #include <ghoti.io/http-client/allocator.h>
 #include <ghoti.io/http-client/core.h>
 #include <ghoti.io/http-client/limits.h>
+#include <ghoti.io/http-client/proxy.h>
 #include <ghoti.io/http-client/redirect.h>
 #include <ghoti.io/http-client/request.h>
 #include <ghoti.io/http-client/retry.h>
@@ -72,7 +73,8 @@ typedef struct GHCLI_ClientConfig {
    * ones too. **A program that fetches URLs others chose sets a rule of zero**, which
    * allows public addresses only: such a URL can otherwise reach the program's own
    * machine and network. Each address a name leads to is judged, and the connection
-   * goes to one that was; one refused address refuses the name.
+   * goes to one that was; one refused address refuses the name. Through a proxy that
+   * cannot be known: see `proxy_past_rule`.
    */
   const GNIO_AddressRule * address_rule;
   GHCLI_AllowFn allow;     ///< Judges the URL itself; NULL allows every one.
@@ -97,6 +99,20 @@ typedef struct GHCLI_ClientConfig {
   const char * const * cleartext_origins;
   size_t cleartext_origin_count; ///< How many.
   GHCLI_TlsSettings tls; ///< How `https:` origins are trusted (tls.h).
+  const GHCLI_ProxyChain * proxy; ///< What requests go through (proxy.h); NULL for none.
+  /** Says it for each URL instead; NULL for none. */
+  GHCLI_ChooseProxyFn choose_proxy;
+  void * choose_proxy_user; ///< Passed to `choose_proxy`.
+  /** How proxies are trusted that are spoken with over TLS, and what they are shown. NULL
+   *  is as in `tls`, with no certificate of the client's. Not kept. */
+  const GHCLI_TlsSettings * proxy_tls;
+  /**
+   * Let requests with an address rule go through a proxy. **The rule then judges only
+   * addresses in URLs**, and `localhost`: the proxy looks names up, and goes where they
+   * lead. Without this, such a request ends with ::GHCLI_CAUSE_POLICY when a proxy is
+   * chosen for it. The proxies' own addresses are never judged.
+   */
+  int proxy_past_rule;
 } GHCLI_ClientConfig;
 
 /** @brief Set every field of @p config to its default; NULL does nothing. */

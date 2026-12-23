@@ -30,6 +30,7 @@
 #include <ghoti.io/http-client/macros.h>
 
 #include <ghoti.io/http-client/client.h>
+#include <ghoti.io/http-client/proxy.h>
 #include <ghoti.io/http-client/request.h>
 
 #include <ghoti.io/cutil/atomic.h>
@@ -59,6 +60,9 @@ typedef struct GHCLI_OldOrigin GHCLI_OldOrigin;
 /** The connections of one loop (lane.c). */
 typedef struct GHCLI_Lane GHCLI_Lane;
 
+/** A chain of proxies as a client goes by it (../proxy/proxy.h). */
+typedef struct GHCLI_Way GHCLI_Way;
+
 struct GHCLI_Client {
   const GHCLI_Allocator * base;  ///< Where the client itself is.
   GNIO_Budget * budget;
@@ -87,6 +91,13 @@ struct GHCLI_Client {
   GHCLI_Protocol protocol;
   GHCLI_OldOrigin * old_origins; ///< The newest first; under the lock.
   size_t old_origin_count;
+  GHCLI_ProxyChain * proxy;
+  GHCLI_ChooseProxyFn choose_proxy;
+  void * choose_proxy_user;
+  int proxy_past_rule;
+  GHCLI_Tls * proxy_tls;         ///< NULL when `tls` is for proxies too.
+  GHCLI_Way * ways;              ///< Under the lock.
+  size_t way_count;
 };
 
 /** The clock every engine and time limit is on. */

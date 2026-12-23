@@ -1,7 +1,9 @@
 #!/bin/sh
 # Start nginx, Apache httpd and the Go server on 127.0.0.1, at the ports NGINX_PORT,
 # APACHE_PORT and GO_PORT, and with HTTP/2 over TLS at NGINX_H2_PORT, APACHE_H2_PORT and
-# GO_H2_PORT; Caddy at CADDY_PORT, httpbin at HTTPBIN_PORT, and the Go server once more, as
+# GO_H2_PORT; the proxies Squid at SQUID_PORT, for everyone, at SQUID_BASIC_PORT and
+# SQUID_DIGEST_PORT, for a, and over TLS at SQUID_TLS_PORT, tinyproxy at TINYPROXY_PORT, for a,
+# Dante at DANTE_PORT and microsocks at MICROSOCKS_PORT, for a; Caddy at CADDY_PORT, httpbin at HTTPBIN_PORT, and the Go server once more, as
 # another origin, at GO_OTHER_PORT; nghttpd over TLS at NGHTTPD_PORT and without at NGHTTPD_PLAIN_PORT; and a TLS
 # server for each word of TLS_SERVERS; and stay until told to stop. With --versions, print what each says it is instead.
 #
@@ -15,7 +17,8 @@ if [ "${1:-}" = --versions ]; then
   printf 'nghttp2-server\t%s\n' "$(dpkg-query -W -f '${Version}' nghttp2-server)"
   printf 'go\t%s\n' "$(goserver --version)"
   printf 'openssl\t%s\n' "$(dpkg-query -W -f '${Version}' openssl)"
-  for p in gnutls-bin libnginx-mod-http-brotli-filter caddy python3-httpbin curl; do
+  for p in gnutls-bin libnginx-mod-http-brotli-filter caddy python3-httpbin curl \
+      squid-openssl tinyproxy-bin dante-server microsocks; do
     printf '%s\t%s\n' "$p" "$(dpkg-query -W -f '${Version}' "$p")"
   done
   exit 0
@@ -168,7 +171,69 @@ http://127.0.0.1:$CADDY_PORT {
   file_server
 }
 CADDY
+# Squid has one way of asking in a process, so there are two of them, and no cache.
+# It drops the root's rights and needs a place of its own to write to.
+squid_conf() {
+  cat <<SQUID
+cache deny all
+cache_mem 0 MB
+access_log none
+cache_log $W/squid-$1.log
+pid_filename $W/squid-$1.pid
+coredump_dir $W
+shutdown_lifetime 0 seconds
+pinger_enable off
+workers 1
+visible_hostname squid
+max_filedescriptors 1024
+acl nowhere port 9
+http_access deny nowhere
+SQUID
+}
+chmod 777 $W
+D=/usr/lib/squid
+{
+  squid_conf open
+  printf 'http_port 127.0.0.1:%s\n' "$SQUID_PORT"
+  printf 'https_port 127.0.0.1:%s tls-cert=%s tls-key=%s\n' "$SQUID_TLS_PORT" $W/server.pem $W/server.key
+  printf 'http_port 127.0.0.1:%s name=basic\nacl asks myportname basic\n' "$SQUID_BASIC_PORT"
+  printf 'auth_param basic program %s/basic_ncsa_auth %s\nauth_param basic realm r\n' $D $W/passwords
+  printf 'acl known proxy_auth REQUIRED\nhttp_access allow asks known\nhttp_access deny asks\n'
+  printf 'http_access allow all\n'
+} > $W/squid-open.conf
+{
+  squid_conf digest
+  printf 'http_port 127.0.0.1:%s\n' "$SQUID_DIGEST_PORT"
+  printf 'auth_param digest program %s/digest_file_auth -c %s\nauth_param digest realm r\n' $D $W/digests
+  printf 'acl known proxy_auth REQUIRED\nhttp_access allow known\nhttp_access deny all\n'
+} > $W/squid-digest.conf
+chmod 644 $W/passwords $W/digests
+cat > $W/tinyproxy.conf <<TINY
+Port $TINYPROXY_PORT
+Listen 127.0.0.1
+Timeout 60
+MaxClients 50
+LogFile "$W/tinyproxy.log"
+BasicAuth a b
+TINY
+cat > $W/danted.conf <<DANTE
+logoutput: stderr
+internal: 127.0.0.1 port = $DANTE_PORT
+external: 127.0.0.1
+socksmethod: none
+clientmethod: none
+user.privileged: root
+user.unprivileged: nobody
+client pass { from: 0/0 to: 0/0 }
+socks block { from: 0/0 to: 0/0 port = 9 }
+socks pass { from: 0/0 to: 0/0 }
+DANTE
 nginx -c $W/nginx.conf &
+squid -N -f $W/squid-open.conf &
+squid -N -f $W/squid-digest.conf &
+tinyproxy -d -c $W/tinyproxy.conf &
+danted -f $W/danted.conf &
+microsocks -i 127.0.0.1 -p "$MICROSOCKS_PORT" -u a -P b &
 apache2 -f $W/apache.conf -DFOREGROUND &
 goserver "$GO_PORT" "$GO_H2_PORT" $W/server.pem $W/server.key "$GO_OTHER_PORT" &
 HOME=$W caddy run --config $W/Caddyfile --adapter caddyfile &

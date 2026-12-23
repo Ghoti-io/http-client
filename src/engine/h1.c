@@ -321,76 +321,6 @@ static GHCLI_Result h1_trailers(GHCLI_Engine * e, GHCLI_EngineStream * s,
 
 // ---- The response ------------------------------------------------------------------
 
-// The next element of a comma-separated list. Zero when there is none.
-static int next_element(
-    const GHTTP_Field * f, size_t * at, const char ** out, size_t * out_len) {
-  while (*at < f->value_len) {
-    size_t from = *at;
-    size_t to = from;
-    while (to < f->value_len && f->value[to] != ',') {
-      to++;
-    }
-    *at = to < f->value_len ? to + 1 : to;
-    while (from < to && (f->value[from] == ' ' || f->value[from] == '\t')) {
-      from++;
-    }
-    while (to > from && (f->value[to - 1] == ' ' || f->value[to - 1] == '\t')) {
-      to--;
-    }
-    if (to > from) {
-      *out = f->value + from;
-      *out_len = to - from;
-      return 1;
-    }
-  }
-  return 0;
-}
-
-static int same_token(const char * s, size_t n, const char * lower) {
-  for (size_t i = 0; i < n; i++) {
-    const char c = s[i];
-    if (lower[i] == '\0' ||
-        (c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c) != lower[i]) {
-      return 0;
-    }
-  }
-  return lower[n] == '\0';
-}
-
-// How many elements of the fields called @p name are @p lower, and how many are not.
-static void count_elements(const GHTTP_Headers * fields, const char * name,
-    const char * lower, size_t * out_same, size_t * out_other) {
-  *out_same = *out_other = 0;
-  const size_t count = ghttp_headers_count(fields);
-  for (size_t i = ghttp_headers_find(fields, name, 0); i < count;
-      i = ghttp_headers_find(fields, name, i + 1)) {
-    GHTTP_Field f;
-    if (ghttp_headers_at(fields, i, &f) != GHTTP_OK) {
-      return;
-    }
-    size_t at = 0;
-    const char * element = NULL;
-    size_t len = 0;
-    while (next_element(&f, &at, &element, &len)) {
-      if (same_token(element, len, lower)) {
-        ++*out_same;
-      } else {
-        ++*out_other;
-      }
-    }
-  }
-}
-
-// RFC 9112 section 9.3.
-static int persists(const GHTTP_Headers * fields, int minor) {
-  size_t yes = 0;
-  size_t no = 0;
-  size_t other = 0;
-  count_elements(fields, "Connection", "close", &no, &other);
-  count_elements(fields, "Connection", "keep-alive", &yes, &other);
-  return no == 0 && (minor >= 1 || yes > 0);
-}
-
 // The parser has checked that it is a number, and the same one if it is repeated.
 static uint64_t declared_length(const GHTTP_Headers * fields) {
   GHTTP_Field f;
@@ -439,7 +369,7 @@ static void take_head(GHCLI_Engine * e, H1 * h) {
     // section 7), and passing it on would present coded octets as the content.
     size_t chunked = 0;
     size_t other = 0;
-    count_elements(fields, "Transfer-Encoding", "chunked", &chunked, &other);
+    ghcli_engine_count_elements(fields, "Transfer-Encoding", "chunked", &chunked, &other);
     if (other > 0) {
       fail(h, GHCLI_ERR_UNSUPPORTED, GHCLI_CAUSE_PROTOCOL, NULL);
       return;
@@ -448,7 +378,7 @@ static void take_head(GHCLI_Engine * e, H1 * h) {
   h->head_done = 1;
   h->peer_is_1_0 = head.minor == 0;
   h->keep =
-      persists(fields, (int)head.minor) && framing != GHTTP_FRAMING_CLOSE;
+      ghcli_engine_persists(fields, (int)head.minor) && framing != GHTTP_FRAMING_CLOSE;
   h->counted = framing == GHTTP_FRAMING_NONE || framing == GHTTP_FRAMING_LENGTH;
   h->left = framing == GHTTP_FRAMING_LENGTH ? declared_length(fields) : 0;
   // An answer before the content was sent. If it refuses the content, the rest has no

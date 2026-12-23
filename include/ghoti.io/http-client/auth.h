@@ -38,10 +38,10 @@
  * **A redirect to another origin ends it** for the request: nothing of the store is sent
  * from then on, also if it is led back.
  *
- * **Secrets need TLS** (RFC 10095 section 3.2). A request with an `Authorization`, a
- * `Proxy-Authorization` or a field marked `sensitive`, or that something of a store would
- * go with, fails with ::GHCLI_CAUSE_INSECURE for an `http:` URL, before anything is sent.
- * Excepted are this machine, `127.0.0.0/8`, `::1` and `localhost`, and the origins in
+ * **Secrets need TLS** (RFC 10095 section 3.2). A request with an `Authorization`
+ * or a field marked `sensitive`, or that something of a store would go with, fails with ::GHCLI_CAUSE_INSECURE for an `http:` URL, before anything is sent.
+ * Excepted are this machine, `127.0.0.0/8`, `::1` and `localhost`, when no proxy is on the
+ * way, and the origins in
  * GHCLI_ClientConfig::cleartext_origins.
  *
  * What a store has is overwritten when it is freed.

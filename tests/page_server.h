@@ -123,6 +123,7 @@ struct Peer {
 struct Server {
   Loop & loop;
   std::function<void(Peer &)> on_data; // after each read
+  std::function<void(Peer &)> on_over; // the client closed its side, or all is over
   std::deque<Peer> peers;
   GNIO_Server * server = nullptr;
   GNIO_Loop * attached = nullptr;
@@ -163,12 +164,21 @@ struct Server {
         peer.certified = s == GTLS_CLIENT_AUTH_AUTHENTICATED;
         peer.server->on_data(peer);
       };
-      h->on_read_eof = [](GNIO_Conn *, void * p) { static_cast<Peer *>(p)->eof = true; };
+      h->on_read_eof = [](GNIO_Conn *, void * p) {
+        Peer & peer = *static_cast<Peer *>(p);
+        peer.eof = true;
+        if (peer.server->on_over) {
+          peer.server->on_over(peer);
+        }
+      };
       h->on_drain = [](GNIO_Conn *, void * p) { static_cast<Peer *>(p)->flush(); };
       h->on_end = [](GNIO_Conn * conn, void * p, GNIO_EndReason why) {
         static_cast<Peer *>(p)->conn = nullptr;
         static_cast<Peer *>(p)->ended = true;
         static_cast<Peer *>(p)->reason = why;
+        if (static_cast<Peer *>(p)->server->on_over) {
+          static_cast<Peer *>(p)->server->on_over(*static_cast<Peer *>(p));
+        }
         gnio_conn_destroy(conn);
       };
       return GNIO_OK;

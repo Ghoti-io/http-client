@@ -56,6 +56,8 @@ typedef struct GHCLI_Route {
   const GNIO_AddressRule * rule; ///< NULL for none.
   GHCLI_Protocol protocol; ///< Never ::GHCLI_PROTOCOL_ANY for an `http:` URL.
   int anonymous; ///< No certificate of the client's: another origin sent it here.
+  GHCLI_Way * way; ///< The proxies to go through; NULL for none. Then there is no `rule`.
+  int forward; ///< The last of them is sent the request, to pass it on.
 } GHCLI_Route;
 
 /**
@@ -83,6 +85,11 @@ typedef struct GHCLI_Link {
   GHCLI_Url * url;
   size_t tls_number; ///< Of its TLS endpoint.
   GHCLI_Protocol protocol; ///< As asked for, and then as it is.
+  int anonymous;   ///< As in the route it was opened for;
+  GHCLI_Way * way; ///< the same, of which this is a use;
+  int forward;     ///< the same: `url` is the last proxy's.
+  int ruled;       ///< `rule` applies.
+  GNIO_AddressRule rule;
 
   // What opening it came to. The phase stays at the last one reached.
   GHCLI_Phase phase;
@@ -90,9 +97,14 @@ typedef struct GHCLI_Link {
   GHCLI_Cause cause;
   const char * setting;
   GNIO_DialReport report;
-  GHCLI_TlsReport tls;
+  GHCLI_TlsReport tls; ///< With whom `url` says.
+  GHCLI_ProxyReport proxy; ///< What failed there, but for the next two;
+  GHTTP_Headers * proxy_fields;
+  uint8_t * proxy_content;
 
   GNIO_Dial * dial;
+  uint64_t dial_until; ///< When it has taken too long, however often it is dialed.
+  size_t dials;
   GNIO_Conn * conn;
   int conn_over;  ///< It has ended.
   int opened;     ///< The pool was told that it is open,
@@ -124,10 +136,21 @@ GNIO_Result ghcli_link_open(GHCLI_Client * client, GCU_Loop * loop,
  *  (RFC 9113 section 9.2.1). */
 void ghcli_link_renegotiated(GHCLI_Link * link);
 
-/** Fill in the endpoint and the name to check the certificate against, both borrowed
- *  from the client and the route's URL. Returns the endpoint's number. */
-size_t ghcli_link_tls(const GHCLI_Client * client, const GHCLI_Route * route,
+/** What a route's connection is with: the server, or the proxy that passes requests on. */
+const GHCLI_Url * ghcli_link_target(const GHCLI_Route * route);
+
+/** Fill in what tells its connections from others with the same target: the proxies on
+ *  the way, the TLS endpoint, and the name to check the certificate against. All is borrowed
+ *  from the client and the route. Returns the endpoint's number, for its sessions. */
+size_t ghcli_link_options(const GHCLI_Client * client, const GHCLI_Route * route,
     GNIO_DialOptions * options);
+
+/** Room for an IPv6 address in brackets. */
+#define GHCLI_LITERAL_MAX 64u
+
+/** A URL's host as `net` has it, an IPv6 address in brackets, which @p room is for. */
+const char * ghcli_link_host(
+    const GHCLI_Url * url, char room[GHCLI_LITERAL_MAX], size_t * out_len);
 
 /** The pool wants it closed. */
 void ghcli_link_close(GHCLI_Link * link);
@@ -158,6 +181,10 @@ void ghcli_link_decline(GHCLI_Link * link);
 
 /** Whether a name is this machine, and dialed as that without being looked up. */
 int ghcli_link_is_localhost(const GHCLI_Url * url);
+
+/** Whether a rule lets a URL's own address be gone to. It does any name but `localhost`:
+ *  where that leads is for whoever looks it up. */
+int ghcli_link_is_allowed(const GHCLI_Url * url, const GNIO_AddressRule * rule);
 
 #ifdef __cplusplus
 }

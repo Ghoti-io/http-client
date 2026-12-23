@@ -54,6 +54,7 @@
 #include "../decode/decode.h"
 #include "../engine/engine.h"
 #include "../engine/h2.h"
+#include "../proxy/proxy.h"
 #include "internal.h"
 #include "link.h"
 #include "redirect.h"
@@ -127,13 +128,11 @@ struct GHCLI_Request {
   GHCLI_EngineEnd there; // which is told when all that came has been
   GHTTP_Headers * trailers;
 
-  // Who asks. `answered` and `asked` are of this place.
+  // Who asks. The talks and `asked` are of this place.
   GHCLI_Credentials * given; // what `on_challenge` gave, in a store of its own
-  uint64_t space;            // what a challenge was found to be for
-  int answered;              // challenges
-  int renewed;               // and one whose nonce had aged
+  GHCLI_AuthTalk who;        // with the server,
+  GHCLI_AuthTalk proxy_who;  // and with the proxy that it is sent to instead
   int asked;                 // the application was
-  GHCLI_AuthAnswer answer;   // what the last attempt had with it
 
   // Of all its attempts, `so_far` and `plan` of those at this place.
   GHCLI_RetrySoFar so_far;
@@ -149,6 +148,12 @@ struct GHCLI_Request {
   GHCLI_RedirectStop redirect_stop;
   GNIO_DialReport report;
   GHCLI_TlsReport tls;
+  GHCLI_ProxyReport proxy; // but for the next two
+  GHTTP_Headers * proxy_fields;
+  uint8_t * proxy_content;
+  int proxy_said; // the response is a proxy's 407, which ends the request
+  char * absolute; // the target for a proxy that passes it on; NULL when none does
+  size_t absolute_len;
 };
 
 // ---- Names ------------------------------------------------------------------------
@@ -157,7 +162,8 @@ const char * ghcli_cause_string(GHCLI_Cause cause) {
   static const char * const names[] = {"none", "policy", "insecure", "resolve",
       "connect", "tls", "cert-name", "cert-expired", "cert-not-yet-valid", "cert-issuer",
       "cert-revoked", "cert-unchecked", "cert-invalid", "cert-policy", "protocol",
-      "content", "cut", "limit", "timeout", "refused", "canceled", "memory", "internal"};
+      "content", "cut", "limit", "timeout", "refused", "proxy", "proxy-refused",
+      "proxy-auth", "canceled", "memory", "internal"};
   _Static_assert(sizeof names / sizeof *names == GHCLI_CAUSE_COUNT, "a name each");
   return (unsigned)cause < GHCLI_CAUSE_COUNT ? names[cause] : "unknown";
 }
@@ -183,9 +189,14 @@ static void unref(GHCLI_Request * r) {
   if (r->extra_free != NULL) {
     r->extra_free(r->extra);
   }
-  ghcli_auth_answer_clear(&r->answer);
+  ghcli_auth_answer_clear(&r->who.answer);
+  ghcli_auth_answer_clear(&r->proxy_who.answer);
   ghcli_credentials_release(r->given);
   ghcli_credentials_release(r->credentials);
+  ghttp_headers_destroy(r->proxy_fields);
+  gcu_allocator_free(c->alloc, r->proxy_content);
+  gcu_allocator_free(c->alloc, r->absolute);
+  ghcli_way_release(r->route.way);
   ghcli_decoder_destroy(r->decoder);
   ghttp_headers_destroy(r->trailers);
   gcu_allocator_free(c->alloc, r->text);
@@ -235,14 +246,46 @@ static GHCLI_Phase phase_now(const GHCLI_Request * r) {
   return l == NULL ? GHCLI_PHASE_QUEUED : l->phase;
 }
 
+// What failed at a proxy. Others may have waited for the same connection, so it is copied;
+// what there is no memory for is left out.
+static void note_proxy(GHCLI_Request * r, const GHCLI_Link * l) {
+  const GHCLI_Allocator * a = r->client->alloc;
+  const size_t count = r->proxy.count;
+  r->proxy = l->proxy;
+  r->proxy.count = count;
+  if (l->proxy_fields != NULL && r->proxy_fields == NULL) {
+    (void)ghcli_fields_copy(a, l->proxy_fields, &r->proxy_fields);
+  }
+  if (l->proxy.content_len > 0 && r->proxy_content == NULL) {
+    r->proxy_content = gcu_allocator_malloc(a, l->proxy.content_len);
+    if (r->proxy_content != NULL) {
+      memcpy(r->proxy_content, l->proxy_content, l->proxy.content_len);
+    } else {
+      r->proxy.content_len = 0;
+      r->proxy.content_cut = 1;
+    }
+  }
+}
+
 // What is known of a connection.
 static void note(GHCLI_Request * r, const GHCLI_Link * l) {
-  if (l != NULL) {
-    r->report = l->report;
-    r->tls = l->tls;
-    if (l->conn != NULL) {
-      ghcli_tls_report(l->conn, &r->tls);
+  if (l == NULL) {
+    return;
+  }
+  r->report = l->report;
+  if (l->proxy.failed > 0) {
+    note_proxy(r, l);
+  }
+  GHCLI_TlsReport * tls = &r->tls;
+  if (l->forward) {
+    if (l->report.hop > 0) {
+      return; // It never came to the one that TLS would be with.
     }
+    tls = &r->proxy.tls;
+  }
+  *tls = l->tls;
+  if (l->conn != NULL) {
+    ghcli_tls_report(l->conn, tls);
   }
 }
 
@@ -261,6 +304,11 @@ static void finish(GHCLI_Request * r, GHCLI_Result result, GHCLI_Cause cause,
     (void)gnio_pool_cancel(r->wait);
     r->wait = NULL;
   }
+  r->proxy.fields = r->proxy_fields;
+  r->proxy.content = r->proxy_content;
+  if (r->route.forward && r->proxy.auth == GHCLI_AUTH_NONE) {
+    r->proxy.auth = r->proxy_who.answer.scheme;
+  }
   const GHCLI_End end = {.result = result,
       .cause = cause,
       .phase = phase,
@@ -268,12 +316,13 @@ static void finish(GHCLI_Request * r, GHCLI_Result result, GHCLI_Cause cause,
       .setting = setting,
       .code = code,
       .attempts = r->attempts,
-      .auth = r->answer.scheme,
+      .auth = r->who.answer.scheme,
       .reused = r->reused,
       .redirects = r->redirects,
       .redirect_stop = r->redirect_stop,
       .dial = r->report,
-      .tls = r->tls};
+      .tls = r->tls,
+      .proxy = r->proxy};
   if (heard(r)) {
     r->handler.on_end(r->user, r, &end);
   }
@@ -381,14 +430,18 @@ static GHCLI_AuthAsk ask_of(const GHCLI_Request * r) {
       .body_len = r->body_len};
 }
 
+static int is_here(const GHCLI_Url * u) {
+  static const uint8_t loopback[16] = {[15] = 1};
+  return (u->host_kind == GHCLI_HOST_IPV4 && u->address[0] == 127) ||
+      (u->host_kind == GHCLI_HOST_IPV6 && memcmp(u->address, loopback, 16) == 0) ||
+      (u->host_kind == GHCLI_HOST_NAME && ghcli_link_is_localhost(u));
+}
+
 // Whether what is sent to where it goes now can be read on the way (RFC 10095 section 3).
+// Past a proxy, this machine is the proxy's.
 static int is_open(const GHCLI_Request * r) {
   const GHCLI_Url * u = r->url;
-  static const uint8_t loopback[16] = {[15] = 1};
-  if (u->scheme == GHCLI_SCHEME_HTTPS ||
-      (u->host_kind == GHCLI_HOST_IPV4 && u->address[0] == 127) ||
-      (u->host_kind == GHCLI_HOST_IPV6 && memcmp(u->address, loopback, 16) == 0) ||
-      (u->host_kind == GHCLI_HOST_NAME && ghcli_link_is_localhost(u))) {
+  if (u->scheme == GHCLI_SCHEME_HTTPS || (r->route.way == NULL && is_here(u))) {
     return 0;
   }
   for (size_t i = 0; i < r->client->cleartext_count; i++) {
@@ -404,13 +457,12 @@ static int is_named(const GHCLI_Field * f, const char * name);
 static int has_secret(const GHCLI_Request * r) {
   for (size_t i = 0; i < r->ask.field_count; i++) {
     const GHCLI_EngineField * f = &r->ask.fields[i];
-    if (f->sensitive || is_named(f, "authorization") ||
-        is_named(f, "proxy-authorization")) {
+    if (f->sensitive || is_named(f, "authorization")) {
       return 1;
     }
   }
   const GHCLI_AuthAsk ask = ask_of(r);
-  return !r->own_answer && ghcli_credentials_would(store_of(r), &ask, r->space);
+  return !r->own_answer && ghcli_credentials_would(store_of(r), &ask, r->who.space);
 }
 
 static int is_insecure(GHCLI_Request * r) {
@@ -421,15 +473,40 @@ static int is_insecure(GHCLI_Request * r) {
   return 1;
 }
 
+// The proxy that is sent the request, to pass it on.
+static const GHCLI_ChainProxy * passer(const GHCLI_Request * r) {
+  const GHCLI_ProxyChain * chain = ghcli_way_chain(r->route.way);
+  return ghcli_proxy_chain_at(chain, ghcli_proxy_chain_count(chain) - 1);
+}
+
+// Who asks that. What a TRACE carries comes back (RFC 9110 section 9.3.8), so it has none.
+static GHCLI_Credentials * proxy_store_of(const GHCLI_Request * r) {
+  const GHCLI_EngineRequest * q = &r->ask;
+  const int trace = q->method_len == 5 && memcmp(q->method, "TRACE", 5) == 0;
+  return trace ? NULL : passer(r)->store;
+}
+
+static GHCLI_AuthAsk proxy_ask_of(const GHCLI_Request * r) {
+  GHCLI_AuthAsk ask = ask_of(r);
+  ask.url = passer(r)->url;
+  ask.target = r->absolute;
+  ask.target_len = r->absolute_len;
+  ask.proxy = 1;
+  return ask;
+}
+
 // What goes with the next attempt. 0 when that failed, which was said.
 static int say_who(GHCLI_Request * r) {
-  ghcli_auth_answer_clear(&r->answer);
-  if (r->own_answer) {
-    return 1;
+  const GHCLI_Allocator * a = r->client->alloc;
+  GHCLI_Result result = GHCLI_OK;
+  if (!r->own_answer) {
+    const GHCLI_AuthAsk ask = ask_of(r);
+    result = ghcli_auth_say(&r->who, store_of(r), &ask, a);
   }
-  const GHCLI_AuthAsk ask = ask_of(r);
-  const GHCLI_Result result = ghcli_credentials_answer(
-      store_of(r), &ask, r->space, r->client->alloc, &r->answer);
+  if (result == GHCLI_OK && r->route.forward) {
+    const GHCLI_AuthAsk ask = proxy_ask_of(r);
+    result = ghcli_auth_say(&r->proxy_who, proxy_store_of(r), &ask, a);
+  }
   if (result != GHCLI_OK) {
     ghcli_request_fail(r, result,
         result == GHCLI_ERR_OOM ? GHCLI_CAUSE_MEMORY : GHCLI_CAUSE_INTERNAL, NULL);
@@ -443,7 +520,7 @@ static GHCLI_Result ask_application(GHCLI_Request * r, const GHCLI_Challenges * 
   const GHCLI_Challenged challenged = {.url = r->url,
       .challenges = list,
       .challenge_count = ghcli_challenges_tell(c, list),
-      .refused = r->answer.scheme};
+      .refused = r->who.answer.scheme};
   if (r->handler.on_challenge == NULL || r->asked || challenged.challenge_count == 0) {
     return GHCLI_OK;
   }
@@ -468,7 +545,7 @@ static GHCLI_Result ask_application(GHCLI_Request * r, const GHCLI_Challenges * 
   r->given = given;
   const GHCLI_AuthAsk ask = ask_of(r);
   static const GHCLI_AuthAnswer nothing = {0};
-  return ghcli_credentials_choose(given, &ask, c, &nothing, 0, &r->space);
+  return ghcli_credentials_choose(given, &ask, c, &nothing, 0, &r->who.space);
 }
 
 // Whether a 401 is kept from the application: it is answered, or ends the request.
@@ -481,18 +558,12 @@ static int answer(GHCLI_Request * r, const GHCLI_EngineHead * head) {
   GHCLI_Challenges c;
   GHCLI_Result result = ghcli_challenges_read(
       head->fields, "www-authenticate", r->client->alloc, &c);
-  r->space = 0;
-  // An answer is wrong when it was made for this server's challenge, unless its nonce has
-  // only aged; what was sent unasked may have been for another.
-  const int aged = r->answered && !r->renewed && r->answer.scheme == GHCLI_AUTH_DIGEST;
-  if (result == GHCLI_OK && (!r->answered || aged)) {
+  r->who.space = 0;
+  if (result == GHCLI_OK) {
     const GHCLI_AuthAsk ask = ask_of(r);
-    result = ghcli_credentials_choose(
-        store_of(r), &ask, &c, &r->answer, r->answered, &r->space);
-    r->renewed = r->renewed || r->answered;
+    result = ghcli_auth_hear(&r->who, store_of(r), &ask, &c);
   }
-  if (result == GHCLI_OK && r->space == 0) {
-    ghcli_credentials_refuse(store_of(r), &r->answer);
+  if (result == GHCLI_OK && r->who.space == 0) {
     result = ask_application(r, &c);
   }
   ghcli_challenges_free(&c);
@@ -504,17 +575,17 @@ static int answer(GHCLI_Request * r, const GHCLI_EngineHead * head) {
         NULL);
     return 1;
   }
-  if (r->space == 0) {
+  if (r->who.space == 0) {
     return 0;
   }
   if (is_insecure(r)) {
     return 1;
   }
   if (!rewind_content(r)) {
-    r->space = 0;
+    r->who.space = 0;
     return 0;
   }
-  r->answered = 1;
+  r->who.answered = 1;
   // Section 15.5.2 of RFC 9110: the server did nothing. The engine reads what is left of
   // the response if that is short, and the connection is kept.
   r->plan = GHCLI_RETRY_AGAIN;
@@ -522,9 +593,72 @@ static int answer(GHCLI_Request * r, const GHCLI_EngineHead * head) {
   return 1;
 }
 
-// What a server says of an answer it took. 0 when it does not know the password.
+// A proxy that passes requests on wants to know who asks: tell it, or end with that.
+static void answer_proxy(GHCLI_Request * r, const GHCLI_EngineHead * head) {
+  const GHCLI_Allocator * a = r->client->alloc;
+  GHCLI_Challenges c;
+  GHCLI_Result result = ghcli_challenges_read(head->fields, "proxy-authenticate", a, &c);
+  r->proxy_who.space = 0;
+  if (result == GHCLI_OK) {
+    const GHCLI_AuthAsk ask = proxy_ask_of(r);
+    result = ghcli_auth_hear(&r->proxy_who, proxy_store_of(r), &ask, &c);
+  }
+  ghcli_challenges_free(&c);
+  if (result == GHCLI_OK && r->proxy_who.space != 0 &&
+      (!r->sent || r->handler.on_rewind != NULL) && rewind_content(r)) {
+    r->proxy_who.answered = 1;
+    r->plan = GHCLI_RETRY_AGAIN;
+    (void)ghcli_engine_cancel(&r->stream, ghcli_now_ms());
+    return;
+  }
+  r->proxy_who.space = 0;
+  if (result == GHCLI_OK) {
+    result = ghcli_fields_copy(a, head->fields, &r->proxy_fields);
+  }
+  if (result != GHCLI_OK) {
+    ghcli_request_fail(r, result,
+        result == GHCLI_ERR_OOM ? GHCLI_CAUSE_MEMORY : GHCLI_CAUSE_INTERNAL, NULL);
+    return;
+  }
+  // It is told when what comes with it is there.
+  r->proxy_said = 1;
+  r->proxy.failed = r->proxy.count;
+  r->proxy.status = head->status;
+}
+
+// Keep what a proxy says with its 407, as far as there is room.
+static void take_proxy_content(GHCLI_Request * r, const uint8_t * data, size_t len) {
+  GHCLI_ProxyReport * p = &r->proxy;
+  const size_t room = GHCLI_PROXY_CONTENT_MAX - p->content_len;
+  const size_t n = len < room ? len : room;
+  if (n > 0) {
+    uint8_t * all = gcu_allocator_realloc(
+        r->client->alloc, r->proxy_content, p->content_len + n);
+    if (all == NULL) {
+      ghcli_request_fail(r, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);
+      return;
+    }
+    memcpy(all + p->content_len, data, n);
+    r->proxy_content = all;
+    p->content_len += n;
+  }
+  if (n < len) {
+    p->content_cut = 1;
+    ghcli_request_fail(r, GHCLI_ERR_REFUSED, GHCLI_CAUSE_PROXY_AUTH, NULL);
+  } else {
+    (void)ghcli_engine_consume(&r->stream, ghcli_now_ms(), len);
+  }
+}
+
+// What a server says of an answer it took, and a proxy that passes requests on. 0 when
+// one does not know the password.
 static int learn(GHCLI_Request * r, const GHTTP_Headers * fields) {
-  const GHCLI_Result result = ghcli_credentials_learn(store_of(r), &r->answer, fields);
+  GHCLI_Result result = ghcli_credentials_learn(
+      store_of(r), &r->who.answer, fields, "authentication-info");
+  if (result == GHCLI_OK && r->route.forward) {
+    result = ghcli_credentials_learn(proxy_store_of(r), &r->proxy_who.answer, fields,
+        "proxy-authentication-info");
+  }
   if (result != GHCLI_OK) {
     ghcli_request_fail(r, result,
         result == GHCLI_ERR_OOM ? GHCLI_CAUSE_MEMORY : GHCLI_CAUSE_PROTOCOL, NULL);
@@ -533,6 +667,60 @@ static int learn(GHCLI_Request * r, const GHTTP_Headers * fields) {
 }
 
 // ---- Its way to a connection ----------------------------------------------------------
+
+// Choose the proxies on the way to its place. 0 when it cannot go there, which was said.
+static int set_way(GHCLI_Request * r) {
+  GHCLI_Client * c = r->client;
+  GHCLI_Route * route = &r->route;
+  ghcli_way_release(route->way);
+  gcu_allocator_free(c->alloc, r->absolute);
+  route->way = NULL;
+  route->forward = 0;
+  r->absolute = NULL;
+  memset(&r->proxy, 0, sizeof r->proxy);
+  route->rule = r->ruled ? &r->rule : NULL;
+  const GHCLI_ProxyChain * chain =
+      c->choose_proxy ? c->choose_proxy(c->choose_proxy_user, r->url) : c->proxy;
+  if (chain == NULL) {
+    return 1;
+  }
+  if (r->ruled && r->rule.allow != GNIO_ADDRESS_ALL &&
+      (!c->proxy_past_rule || !ghcli_link_is_allowed(r->url, &r->rule))) {
+    ghcli_request_fail(r, GHCLI_ERR_REFUSED, GHCLI_CAUSE_POLICY, NULL);
+    return 0;
+  }
+  route->rule = NULL;
+  const size_t count = ghcli_proxy_chain_count(chain);
+  GHCLI_Result result = ghcli_way_get(c, chain, &route->way);
+  r->proxy.count = count;
+  route->forward = result == GHCLI_OK && r->url->scheme == GHCLI_SCHEME_HTTP &&
+      r->protocol != GHCLI_PROTOCOL_HTTP2 &&
+      ghcli_proxy_chain_at(chain, count - 1)->kind != GHCLI_PROXY_SOCKS5;
+  if (route->forward) {
+    static const char scheme[] = "http://";
+    const size_t n = sizeof scheme - 1;
+    const GHCLI_EngineRequest * q = &r->ask;
+    r->absolute_len = n + q->authority_len + q->target_len;
+    r->absolute = gcu_allocator_malloc(c->alloc, r->absolute_len);
+    if (r->absolute != NULL) {
+      memcpy(r->absolute, scheme, n);
+      memcpy(r->absolute + n, q->authority, q->authority_len);
+      memcpy(r->absolute + n + q->authority_len, q->target, q->target_len);
+    } else {
+      result = GHCLI_ERR_OOM;
+    }
+  }
+  if (result == GHCLI_ERR_UNSUPPORTED) {
+    while (ghcli_proxy_chain_at(chain, r->proxy.failed++)->kind != GHCLI_PROXY_HTTPS) {
+    }
+    r->proxy.cause = GHCLI_CAUSE_TLS;
+    ghcli_request_fail(r, result, GHCLI_CAUSE_PROXY, NULL);
+  } else if (result != GHCLI_OK) {
+    ghcli_request_fail(r, result,
+        result == GHCLI_ERR_OOM ? GHCLI_CAUSE_MEMORY : GHCLI_CAUSE_INTERNAL, NULL);
+  }
+  return result == GHCLI_OK;
+}
 
 // Wait for a connection.
 static void attempt(GHCLI_Request * r, GNIO_PoolUse use) {
@@ -569,6 +757,7 @@ static void again(GHCLI_Request * r, GHCLI_RetryHow how) {
   r->body_at = 0;
   memset(&r->report, 0, sizeof r->report);
   memset(&r->tls, 0, sizeof r->tls);
+  r->proxy = (GHCLI_ProxyReport){.count = r->proxy.count};
   if (how == GHCLI_RETRY_LATER) {
     r->retry_at = ghcli_now_ms() + r->delay_ms;
     return;
@@ -704,13 +893,16 @@ static void follow(GHCLI_Request * r) {
     r->given = NULL;
     r->credentials = NULL;
   }
-  r->space = 0;
-  r->answered = 0;
-  r->renewed = 0;
+  ghcli_auth_answer_clear(&r->who.answer);
+  ghcli_auth_answer_clear(&r->proxy_who.answer);
+  memset(&r->who, 0, sizeof r->who);
+  memset(&r->proxy_who, 0, sizeof r->proxy_who);
   r->asked = 0;
   r->redirects++;
   memset(&r->so_far, 0, sizeof r->so_far);
-  again(r, GHCLI_RETRY_AGAIN);
+  if (set_way(r)) {
+    again(r, GHCLI_RETRY_AGAIN);
+  }
 }
 
 const GHCLI_Url * ghcli_request_url(const GHCLI_Request * r) {
@@ -828,6 +1020,13 @@ static void tell_head(void * user, const GHCLI_EngineHead * head) {
   enter(r);
   r->phase = GHCLI_PHASE_RECEIVING;
   ghcli_link_heard(r->link, head->fields);
+  if (head->status == 407 && r->route.forward) {
+    if (r->why_cause == GHCLI_CAUSE_NONE && heard(r)) {
+      answer_proxy(r, head);
+    }
+    leave(r);
+    return;
+  }
   if (head->status != 401 && !learn(r, head->fields)) {
     leave(r);
     return;
@@ -852,7 +1051,9 @@ static void tell_head(void * user, const GHCLI_EngineHead * head) {
 static void tell_content(void * user, const uint8_t * data, size_t len) {
   GHCLI_Request * r = user;
   enter(r);
-  if (r->decoder != NULL) {
+  if (r->proxy_said) {
+    take_proxy_content(r, data, len);
+  } else if (r->decoder != NULL) {
     if (ghcli_decoder_give(r->decoder, data, len) != GHCLI_OK) {
       ghcli_request_fail(r, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);
     } else {
@@ -872,7 +1073,7 @@ static void tell_content(void * user, const uint8_t * data, size_t len) {
 static void tell_trailers(void * user, const GHTTP_Headers * trailers) {
   GHCLI_Request * r = user;
   enter(r);
-  if (!learn(r, trailers)) {
+  if (r->proxy_said || !learn(r, trailers)) {
     leave(r);
     return;
   }
@@ -928,6 +1129,9 @@ static void tell_end(void * user, const GHCLI_EngineEnd * end) {
   ghcli_link_done(l);
   if (end->cause == GHCLI_CAUSE_CANCELED && r->why_cause != GHCLI_CAUSE_NONE) {
     finish(r, r->why, r->why_cause, end->processed, r->why_setting, 0);
+  } else if (r->proxy_said) {
+    r->proxy.content_cut = end->result != GHCLI_OK;
+    finish(r, GHCLI_ERR_REFUSED, GHCLI_CAUSE_PROXY_AUTH, end->processed, NULL, 0);
   } else if (r->next.to != NULL) {
     follow(r);
   } else if (r->plan != GHCLI_RETRY_STOP) {
@@ -979,10 +1183,19 @@ static void start_on(GHCLI_Request * r, GHCLI_Link * l) {
     return;
   }
   GHCLI_EngineRequest q = r->ask;
-  if (r->answer.value != NULL) {
-    // fill() left room for it.
-    ((GHCLI_EngineField *)(uintptr_t)q.fields)[q.field_count++] = (GHCLI_EngineField){
-        "Authorization", 13, r->answer.value, r->answer.len, 1};
+  // fill() left room for both.
+  GHCLI_EngineField * fields = (GHCLI_EngineField *)(uintptr_t)q.fields;
+  if (r->who.answer.value != NULL) {
+    fields[q.field_count++] = (GHCLI_EngineField){
+        "Authorization", 13, r->who.answer.value, r->who.answer.len, 1};
+  }
+  if (r->route.forward) {
+    q.target = r->absolute; // RFC 9112 section 3.2.2
+    q.target_len = r->absolute_len;
+  }
+  if (r->route.forward && r->proxy_who.answer.value != NULL) {
+    fields[q.field_count++] = (GHCLI_EngineField){"Proxy-Authorization", 19,
+        r->proxy_who.answer.value, r->proxy_who.answer.len, 1};
   }
   r->link = l;
   r->reused = gnio_pool_place_uses(l->place) > 1;
@@ -1121,7 +1334,9 @@ static void begin(GHCLI_Request * r) {
   ghcli_budget_request(&c->retries, now);
   (void)GCU_MUTEX_UNLOCK(c->lock);
   r->phase = GHCLI_PHASE_QUEUED;
-  attempt(r, GNIO_POOL_ANY);
+  if (set_way(r)) {
+    attempt(r, GNIO_POOL_ANY);
+  }
 }
 
 // ---- Between threads ---------------------------------------------------------------------------------
@@ -1367,7 +1582,8 @@ static void fill(GHCLI_Request * r, const GHCLI_RequestOptions * o, Block * b) {
   r->decode = decode;
   count += (own ? 1 : 0) + (decode ? 1 : 0);
   GHCLI_EngineField * fields = (GHCLI_EngineField *)(void *)b->base;
-  b->at += (count + 1) * sizeof *fields; // and one for `Authorization`
+  // And two that say who asks: see start_on().
+  b->at += (count + 2) * sizeof *fields;
   for (size_t i = 0; i < o->field_count; i++) {
     const GHCLI_Field * f = &o->fields[i];
     const char * name = put(b, f->name, f->name_len);
@@ -1405,7 +1621,8 @@ static int options_are_whole(const GHCLI_RequestOptions * o) {
   }
   for (size_t i = 0; i < o->field_count; i++) {
     const GHCLI_Field * f = &o->fields[i];
-    if (f->name == NULL || (f->value == NULL && f->value_len != 0)) {
+    if (f->name == NULL || (f->value == NULL && f->value_len != 0) ||
+        is_named(f, "proxy-authorization")) {
       return 0;
     }
   }
@@ -1454,7 +1671,6 @@ static GHCLI_Result prepare(GHCLI_Request * r, const GHCLI_RequestOptions * o) {
       o->content_kind == GHCLI_CONTENT_STREAMED;
   r->idempotent =
       o->idempotent || ghcli_method_is_idempotent(q->method, q->method_len);
-  r->route.rule = r->ruled ? &r->rule : NULL;
   r->route.protocol = r->protocol;
   // A tunnel is not an exchange, and HTTP/1.1's engine refuses it too.
   const int tunnel = q->method_len == 7 && memcmp(q->method, "CONNECT", 7) == 0;

@@ -626,7 +626,7 @@ static GHCLI_Result put_places(Space * s, Text * t, const GHCLI_AuthAsk * ask,
     s->places[s->place_count++] = put(t, ask->url->path, len);
     return GHCLI_OK;
   }
-  if (domain == NULL || domain[strspn(domain, " ")] == '\0') {
+  if (domain == NULL || ask->proxy || domain[strspn(domain, " ")] == '\0') {
     s->places[s->place_count++] = put(t, "/", 1);
     return GHCLI_OK;
   }
@@ -858,13 +858,12 @@ static int proves(const GHCLI_AuthAnswer * a, const GHCLI_Challenges * info) {
 }
 
 GHCLI_Result ghcli_credentials_learn(GHCLI_Credentials * s,
-    const GHCLI_AuthAnswer * answer, const GHTTP_Headers * fields) {
+    const GHCLI_AuthAnswer * answer, const GHTTP_Headers * fields, const char * name) {
   if (s == NULL || answer->scheme != GHCLI_AUTH_DIGEST) {
     return GHCLI_OK;
   }
   GHCLI_Challenges info;
-  GHCLI_Result result =
-      ghcli_auth_info_read(fields, "authentication-info", s->allocator, &info);
+  GHCLI_Result result = ghcli_auth_info_read(fields, name, s->allocator, &info);
   if (result != GHCLI_OK || info.count == 0) {
     ghcli_challenges_free(&info);
     return result;
@@ -891,5 +890,31 @@ GHCLI_Result ghcli_credentials_learn(GHCLI_Credentials * s,
     }
   }
   ghcli_challenges_free(&info);
+  return result;
+}
+
+// ---- One who asks ---------------------------------------------------------------------------------
+
+GHCLI_Result ghcli_auth_say(GHCLI_AuthTalk * talk, GHCLI_Credentials * store,
+    const GHCLI_AuthAsk * ask, const GHCLI_Allocator * allocator) {
+  ghcli_auth_answer_clear(&talk->answer);
+  return ghcli_credentials_answer(store, ask, talk->space, allocator, &talk->answer);
+}
+
+GHCLI_Result ghcli_auth_hear(GHCLI_AuthTalk * t, GHCLI_Credentials * store,
+    const GHCLI_AuthAsk * ask, const GHCLI_Challenges * challenges) {
+  GHCLI_Result result = GHCLI_OK;
+  t->space = 0;
+  // An answer is wrong when it was made for this one's challenge, unless its nonce has
+  // only aged; what was sent unasked may have been for another.
+  const int aged = t->answered && !t->renewed && t->answer.scheme == GHCLI_AUTH_DIGEST;
+  if (!t->answered || aged) {
+    result = ghcli_credentials_choose(
+        store, ask, challenges, &t->answer, t->answered, &t->space);
+    t->renewed = t->renewed || t->answered;
+  }
+  if (result == GHCLI_OK && t->space == 0) {
+    ghcli_credentials_refuse(store, &t->answer);
+  }
   return result;
 }

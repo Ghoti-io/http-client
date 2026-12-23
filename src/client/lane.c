@@ -164,6 +164,7 @@ typedef struct Partition {
   uint32_t ruled;
   uint32_t allow;
   uint32_t protocol; // where TLS does not say
+  uint32_t forward;  // to a proxy as one, and not as a server
 } Partition;
 
 // How long requests wait for the first connection to a server that may speak HTTP/2, on
@@ -173,28 +174,19 @@ typedef struct Partition {
 GNIO_Result ghcli_lane_acquire(GHCLI_Client * client, GCU_Loop * loop,
     const GHCLI_Route * route, GNIO_PoolUse use, GNIO_PoolReadyFn fn, void * user,
     GNIO_PoolWait ** out_wait) {
-  const GHCLI_Url * u = route->url;
-  Partition partition = {0, 0, (uint32_t)route->protocol};
+  const GHCLI_Url * u = ghcli_link_target(route);
+  Partition partition = {
+      0, 0, (uint32_t)route->protocol, route->forward ? 1u : 0u};
   if (route->rule != NULL) {
     partition.ruled = 1;
     partition.allow = route->rule->allow;
   }
   GNIO_DialOptions o;
   memset(&o, 0, sizeof o);
-  if (u->scheme == GHCLI_SCHEME_HTTPS) {
-    (void)ghcli_link_tls(client, route, &o);
-  }
-  // `net` has an IPv6 literal in brackets, which the URL is kept without.
-  char literal[64];
-  const char * host = u->host;
-  size_t host_len = u->host_len;
-  if (u->host_kind == GHCLI_HOST_IPV6 && host_len + 2 <= sizeof literal) {
-    literal[0] = '[';
-    memcpy(literal + 1, host, host_len);
-    literal[host_len + 1] = ']';
-    host = literal;
-    host_len += 2;
-  }
+  (void)ghcli_link_options(client, route, &o);
+  char room[GHCLI_LITERAL_MAX];
+  size_t host_len = 0;
+  const char * host = ghcli_link_host(u, room, &host_len);
   GNIO_PoolTarget target;
   memset(&target, 0, sizeof target);
   GNIO_Result r =

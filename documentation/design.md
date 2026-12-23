@@ -2,7 +2,7 @@
 
 **Status:** design. *What exists*, *Settings*, *URLs*, *Engines*,
 and the sections from *HTTP/1.1* to *TLS* describe the code. *Scope* also names what is
-planned and not written yet: WebSocket, HTTP/3 and proxies.
+planned and not written yet: WebSocket and HTTP/3.
 
 ## Purpose
 
@@ -53,6 +53,8 @@ that first follows it.
 | Text | What it decides here |
 | --- | --- |
 | RFC 1035 | how long a host name and its labels can be |
+| RFC 1928, 1929 | SOCKS5, and what a name and a password for it may be |
+| RFC 3875 | why `HTTP_PROXY` is not read from the environment |
 | RFC 3986 | how a URL is read, resolved and written |
 | RFC 1952, 7932, 8878, 9659 | gzip, brotli, zstd, and the largest window of zstd in HTTP |
 | RFC 6066 | the name a TLS client says it wants |
@@ -72,8 +74,8 @@ that first follows it.
 - **Revocation of a server's certificate.** The evidence is fetched by
   [certificate-fetch](https://github.com/Ghoti-io/certificate-fetch), which
   `http-server` uses as well. Neither runtime depends on the other.
-- **Proxies.** SOCKS5 and HTTP CONNECT proxies come through `net`, which is planned to
-  grow them with the first client that needs them.
+- **Proxies.** HTTP proxies, reached in the clear or over TLS, and SOCKS5 proxies, one or several
+  in a row (*Proxies*, below). `net` opens the way through them.
 
 Its protocol engines are its own. What it shares with `http-server` is the
 codec, `http`: the server's engines are written for the server's role throughout,
@@ -127,14 +129,17 @@ build.
   `fiber.h` has calls that wait. `examples/get.c` uses it.
 - What stands between a request and the exchanges it takes: *Redirects*, *Decoding* and
   *Authentication*.
+- Proxies, by rules, by a function or as the environment says (*Proxies*).
 - Unit tests of all of the above; fuzz harnesses for the URL reader,
   `tests/fuzz/fuzz_url.cpp`, the two engines, `fuzz_h1_client.cpp` and `fuzz_h2_client.cpp`,
-  the decoding of content, `fuzz_decode.cpp`, and challenges with the answers to them,
-  `fuzz_challenge.cpp`; and the gates `make test` runs.
+  the decoding of content, `fuzz_decode.cpp`, challenges with the answers to them,
+  `fuzz_challenge.cpp`, and what comes from outside about proxies, `fuzz_proxy.cpp`; and the
+  gates `make test` runs.
 - `make check-interop` runs the client against nginx, Apache httpd, Go's `net/http`,
   nghttpd, Caddy, httpbin, the test servers of OpenSSL and GnuTLS, and
-  `http-server`'s echo example, and compares the redirects it follows with curl's. All but the last are in one image, built by
-  `make interop-build` from pins in `tools/oracle/containers`. It is not part of
+  `http-server`'s echo example, directly and through Squid, tinyproxy, Dante and
+  microsocks, alone and one after another, and compares the redirects it follows with
+  curl's. All but the echo example are in one image, built by `make interop-build` from pins in `tools/oracle/containers`. It is not part of
   `make test`, because it needs a container engine. It fails when the image is missing or
   is not as pinned, and after the servers are stopped it requires that a case of each
   fails.
@@ -413,8 +418,8 @@ made with the first and gone when nothing is left in it. The pools of a client s
 `net`'s design document has its rules.
 
 **What a connection is shared by.** Requests for the same scheme, host and port, with the
-same TLS settings, client certificate and choice of version, under the same address rule. The rule is part
-of it because a request that may only reach public addresses must not ride on a connection
+same TLS settings, client certificate and choice of version, by the same proxies, under the same address
+rule. The rule is part of it because a request that may only reach public addresses must not ride on a connection
 that another one made to a private address.
 
 **When a connection is not used again.** For HTTP/2, a GOAWAY, an error of the connection or the
@@ -563,8 +568,61 @@ settings name.
 own. The example in RFC 7616 section 3.9.2 was computed with SHA-512 cut short, and does not
 agree.
 
-**A redirect to another origin ends the use of the store for the request.** Answering a proxy's 407
-is not written yet.
+**A redirect to another origin ends the use of the store for the request.**
+
+**A proxy's 407 is answered by the same rules**, from the proxy's own credentials and never from the
+server's (*Proxies*).
+
+## Proxies
+
+`src/proxy`: `chain.c` reads what a proxy is and keeps them in a row, `rules.c` says which URL goes by
+which, `connect.c` is the CONNECT exchange, with no socket, and `way.c` makes `net`'s route of them.
+`net` dials the first proxy, runs the exchanges, and hands over a connection to the far end.
+
+**Which one.** `proxy` is one chain for everything, and `choose_proxy` a function that is asked for
+each URL, redirects included. `ghcli_proxy_rules_choose()` is such a function. Its rules come from
+settings or from the environment, `http_proxy`, `https_proxy`,
+`all_proxy` and `no_proxy`, and the environment is read only when a program asks for that. `HTTP_PROXY`
+in capitals is not read: in a CGI program anyone who sends a `Proxy:` field sets it (RFC 3875 section
+4.1.18). A variable that is empty means no proxy.
+
+**This machine is never reached by a proxy** under rules: `localhost`, the names under it and the
+loopback addresses. A proxy has a `localhost` of its own.
+
+**`https:` is a tunnel.** The proxy sees a host and a port, and TLS is with the server. **`http:` is
+handed to the last proxy of a chain when that is an HTTP one**, as RFC 9112 section 3.2.2 has it, and
+is a tunnel through SOCKS5. A client that is set to HTTP/2 alone tunnels it as well.
+
+**A name is looked up by the proxy**, SOCKS5 included, so that nothing about where a request goes
+reaches the local resolver. `socks5:` and `socks5h:` are the same here.
+
+**Trust.** What a proxy says in place of a tunnel is never the server's response, since it would
+come with an `https:` URL's authority: the request fails with `proxy-refused` or `proxy-auth`, and the
+report has the proxy's status, fields and up to 64 KiB of its content. A 407 from inside a tunnel is the
+server's own response. A 407 that cannot be answered for an `http:` URL fails the request too.
+
+**Credentials for a proxy** are sent when it asks, or at once if they are marked so. They go to the
+proxy and into no tunnel. They go in the clear to a proxy that is reached so, because the program named
+that proxy together with them; the rule about secrets without TLS is about where a URL leads. A request
+cannot have a `Proxy-Authorization` field of its own, which might reach a server. TRACE carries none,
+since it is sent back.
+
+**A proxy that closes after its 407** is dialed again, no more than twice for each proxy in the chain,
+within the one time for connecting.
+
+**TLS with a proxy** has the client's settings without its certificates, which are for servers;
+`proxy_tls` gives other settings. It is not resumed.
+
+**An address rule cannot see past a proxy**, which looks up the name itself. So a request under a rule
+fails with `policy` when it would go by one, unless `proxy_past_rule` says that the proxy is trusted
+to decide. A URL that has an address for its host is judged even so. The proxies' own addresses are
+not judged: the program named them, and they are often private.
+
+**A connection is used again** only for requests that go by the same chain, and one on which requests are
+handed to a proxy never has a tunnel's place. A client remembers the routes of 64 chains.
+
+**Left out.** SOCKS4, which has no way to say IPv6; SOCKS5's BIND and UDP ASSOCIATE; GSSAPI; SOCKS5
+over TLS; and automatic configuration by a script, which would need an interpreter of one.
 
 ## Where a request may go
 

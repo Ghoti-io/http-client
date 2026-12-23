@@ -1,0 +1,6 @@
+ÔHTTP/1.1 407 Who
+Proxy-Authenticate: Basic realm="r"
+Content-Length: 1
+
+xHTTP/1.1 200 Go
+

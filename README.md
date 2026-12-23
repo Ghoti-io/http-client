@@ -8,7 +8,7 @@ It speaks HTTP/1.1 and HTTP/2, with or without TLS. It is written in C17, works 
 ## What's planned
 
 - WebSocket.
-- Proxies, cookies and a cache.
+- Cookies and a cache.
 
 It is built on [HTTP](https://github.com/Ghoti-io/http),
 [Net](https://github.com/Ghoti-io/net) and
@@ -36,6 +36,9 @@ The library has not had its first release, so all of this can still change.
 - Signing in with Basic, Bearer and Digest, from credentials that you give a store, in
   [`auth.h`](include/ghoti.io/http-client/auth.h). They are not sent without TLS unless you
   say for which server they may be.
+- Proxies: HTTP, HTTP over TLS, and SOCKS5, one or several in a row, chosen by rules, by a
+  function of yours, or by the usual environment variables, in
+  [`proxy.h`](include/ghoti.io/http-client/proxy.h). None is used unless you say so.
 - A small response in one call: `ghcli_fetch()` in
   [`fetch.h`](include/ghoti.io/http-client/fetch.h).
 - The same from a fiber, with calls that wait, in

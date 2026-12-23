@@ -1,0 +1,11 @@
+³HTTP/1.1 407 Who
+Proxy-Authenticate: Digest realm="r", qop="auth", nonce="n", algorithm=SHA-256
+Content-Length: 0
+
+HTTP/1.1 407 Who
+Proxy-Authenticate: Digest realm="r", qop="auth", nonce="m", stale=true, algorithm=SHA-256
+Content-Length: 0
+
+HTTP/1.1 200 Go
+Proxy-Authentication-Info: nextnonce="o"
+

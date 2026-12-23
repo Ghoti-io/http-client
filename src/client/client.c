@@ -36,6 +36,7 @@
 
 #include "../auth/auth.h"
 #include "../decode/decode.h"
+#include "../proxy/proxy.h"
 #include "internal.h"
 #include "link.h"
 
@@ -68,6 +69,13 @@ static int take_apart(GHCLI_Client * c) {
     }
     c->dialer = NULL;
   }
+  ghcli_ways_clear(c); // which hold endpoints
+  ghcli_proxy_chain_release(c->proxy);
+  c->proxy = NULL;
+  if (!ghcli_tls_destroy(c->proxy_tls)) {
+    return 0;
+  }
+  c->proxy_tls = NULL;
   if (!ghcli_tls_destroy(c->tls)) {
     return 0;
   }
@@ -111,6 +119,7 @@ static GHCLI_Result make_dialer(GHCLI_Client * c, const GHCLI_ClientConfig * con
   d.clock = gnio_clock_system();
   d.timeouts.dial_ms = c->timeouts.connect_ms;
   d.timeouts.handshake_ms = c->timeouts.handshake_ms;
+  d.timeouts.hop_ms = c->timeouts.connect_ms; // a proxy may take all there is
   if (d.timeouts.resolution_delay_ms > d.timeouts.dial_ms) {
     d.timeouts.resolution_delay_ms = d.timeouts.dial_ms;
   }
@@ -161,7 +170,20 @@ static GHCLI_Result make_tls(
       .budget = c->budget,
       .resolver = config->resolver,
       .handshake_ms = c->timeouts.handshake_ms};
-  return ghcli_tls_create(&config->tls, &with, &c->tls, why);
+  GHCLI_Result r = ghcli_tls_create(&config->tls, &with, &c->tls, why);
+  if (r == GHCLI_OK && config->proxy_tls != NULL) {
+    r = ghcli_tls_create(config->proxy_tls, &with, &c->proxy_tls, why);
+    if (r == GHCLI_OK && c->proxy_tls == NULL) {
+      *why = "proxy_tls says that there is no TLS";
+      return GHCLI_ERR_INVALID;
+    }
+  }
+  if (r == GHCLI_OK && c->proxy != NULL && ghcli_proxy_chain_needs_tls(c->proxy) &&
+      c->tls == NULL && c->proxy_tls == NULL) {
+    *why = "the proxy needs TLS, and there is none";
+    return GHCLI_ERR_INVALID;
+  }
+  return r;
 }
 
 GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
@@ -214,6 +236,10 @@ GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
     c->rule = *config->address_rule;
   }
   c->credentials = ghcli_credentials_ref(config->credentials);
+  c->proxy = ghcli_proxy_chain_ref(config->proxy);
+  c->choose_proxy = config->choose_proxy;
+  c->choose_proxy_user = config->choose_proxy_user;
+  c->proxy_past_rule = config->proxy_past_rule != 0;
   c->allow = config->allow;
   c->allow_user = config->allow_user;
   GHCLI_Result result = GHCLI_ERR_OOM;

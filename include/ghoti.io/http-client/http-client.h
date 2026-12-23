@@ -37,6 +37,7 @@
 #include <ghoti.io/http-client/fiber.h>
 #include <ghoti.io/http-client/libver.h>
 #include <ghoti.io/http-client/limits.h>
+#include <ghoti.io/http-client/proxy.h>
 #include <ghoti.io/http-client/request.h>
 #include <ghoti.io/http-client/redirect.h>
 #include <ghoti.io/http-client/retry.h>

@@ -152,7 +152,9 @@ typedef struct GHCLI_Head {
  *         response. */
 typedef enum GHCLI_Cause {
   GHCLI_CAUSE_NONE = 0, ///< It has a whole response.
-  GHCLI_CAUSE_POLICY,   ///< An address rule or the client's `allow` refused the place.
+  /** An address rule or the client's `allow` refused the place, or there is a rule and a
+   *  proxy, and no ::GHCLI_ClientConfig.proxy_past_rule. */
+  GHCLI_CAUSE_POLICY,
   /** A secret would have gone to an `http:` server; auth.h. */
   GHCLI_CAUSE_INSECURE,
   GHCLI_CAUSE_RESOLVE,  ///< The name has no address, or could not be looked up.
@@ -175,6 +177,11 @@ typedef enum GHCLI_Cause {
   GHCLI_CAUSE_LIMIT,    ///< A limit was passed; `setting` says which.
   GHCLI_CAUSE_TIMEOUT,  ///< A time limit; `setting` says which.
   GHCLI_CAUSE_REFUSED,  ///< The server refused or reset the stream.
+  /** A proxy could not be spoken with; ::GHCLI_ProxyReport.cause says why, as it would of
+   *  a server. */
+  GHCLI_CAUSE_PROXY,
+  GHCLI_CAUSE_PROXY_REFUSED, ///< A proxy would not go on to the next place.
+  GHCLI_CAUSE_PROXY_AUTH,    ///< It wants to know who asks, or did not take what it was told.
   GHCLI_CAUSE_CANCELED, ///< Canceled by the application.
   GHCLI_CAUSE_MEMORY,   ///< An allocation failed.
   GHCLI_CAUSE_INTERNAL, ///< A defect of this library.
@@ -210,6 +217,25 @@ typedef enum GHCLI_Processed {
   GHCLI_PROCESSED_YES
 } GHCLI_Processed;
 
+/** @brief What is known of the proxies on a request's way. All zero without. */
+typedef struct GHCLI_ProxyReport {
+  size_t count;      ///< How many there were.
+  size_t failed;     ///< The one that ended the request, 1 for the first; 0 for none.
+  GHCLI_Cause cause; ///< With ::GHCLI_CAUSE_PROXY, why.
+  /** The status that an HTTP proxy refused with; 0 when it did not. */
+  int status;
+  /** What came with it, or NULL. These are there until the request is released. */
+  const GHTTP_Headers * fields;
+  const uint8_t * content; ///< Its content, as it came; at most 64 KiB.
+  size_t content_len;      ///< The length of that.
+  int content_cut;         ///< There was more of it, or was to be.
+  int socks_reply; ///< What a SOCKS5 proxy refused with (RFC 1928 section 6), or 0.
+  /** What the library said who asks with, to that proxy or the one that passes the request
+   *  on. */
+  GHCLI_AuthScheme auth;
+  GHCLI_TlsReport tls; ///< Of TLS with that same one, as far as it is known.
+} GHCLI_ProxyReport;
+
 /** @brief The end of a request. */
 typedef struct GHCLI_End {
   GHCLI_Result result; ///< ::GHCLI_OK only for a whole response.
@@ -232,6 +258,7 @@ typedef struct GHCLI_End {
    *  error, how many attempts, how long, and the address. All zero without one. */
   GNIO_DialReport dial;
   GHCLI_TlsReport tls; ///< Of the connection. All zero without TLS.
+  GHCLI_ProxyReport proxy; ///< Of the proxies (proxy.h).
 } GHCLI_End;
 
 // ---- The callbacks -----------------------------------------------------------------
@@ -299,7 +326,8 @@ typedef struct GHCLI_RequestOptions {
   /**
    * The fields. The library writes `Host`, `Content-Length`, `Transfer-Encoding`,
    * `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`, `Upgrade` and `Expect`
-   * itself and refuses them here. A `User-Agent` here replaces the client's.
+   * itself and refuses them here, as it does `Proxy-Authorization`, which is a proxy's
+   * and not a server's (proxy.h). A `User-Agent` here replaces the client's.
    */
   const GHCLI_Field * fields;
   size_t field_count;    ///< How many.

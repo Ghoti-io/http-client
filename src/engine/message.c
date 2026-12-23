@@ -134,3 +134,73 @@ GHTTP_Result ghcli_engine_fill(const GHCLI_Allocator * a, GHTTP_Request * to,
   }
   return r;
 }
+
+// ---- What a response says of its connection -----------------------------------------
+
+// The next element of a comma-separated list. Zero when there is none.
+static int next_element(
+    const GHTTP_Field * f, size_t * at, const char ** out, size_t * out_len) {
+  while (*at < f->value_len) {
+    size_t from = *at;
+    size_t to = from;
+    while (to < f->value_len && f->value[to] != ',') {
+      to++;
+    }
+    *at = to < f->value_len ? to + 1 : to;
+    while (from < to && (f->value[from] == ' ' || f->value[from] == '\t')) {
+      from++;
+    }
+    while (to > from && (f->value[to - 1] == ' ' || f->value[to - 1] == '\t')) {
+      to--;
+    }
+    if (to > from) {
+      *out = f->value + from;
+      *out_len = to - from;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int same_token(const char * s, size_t n, const char * lower) {
+  for (size_t i = 0; i < n; i++) {
+    const char c = s[i];
+    if (lower[i] == '\0' ||
+        (c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c) != lower[i]) {
+      return 0;
+    }
+  }
+  return lower[n] == '\0';
+}
+
+void ghcli_engine_count_elements(const GHTTP_Headers * fields, const char * name,
+    const char * lower, size_t * out_same, size_t * out_other) {
+  *out_same = *out_other = 0;
+  const size_t count = ghttp_headers_count(fields);
+  for (size_t i = ghttp_headers_find(fields, name, 0); i < count;
+      i = ghttp_headers_find(fields, name, i + 1)) {
+    GHTTP_Field f;
+    if (ghttp_headers_at(fields, i, &f) != GHTTP_OK) {
+      return;
+    }
+    size_t at = 0;
+    const char * element = NULL;
+    size_t len = 0;
+    while (next_element(&f, &at, &element, &len)) {
+      if (same_token(element, len, lower)) {
+        ++*out_same;
+      } else {
+        ++*out_other;
+      }
+    }
+  }
+}
+
+int ghcli_engine_persists(const GHTTP_Headers * fields, int minor) {
+  size_t yes = 0;
+  size_t no = 0;
+  size_t other = 0;
+  ghcli_engine_count_elements(fields, "Connection", "close", &no, &other);
+  ghcli_engine_count_elements(fields, "Connection", "keep-alive", &yes, &other);
+  return no == 0 && (minor >= 1 || yes > 0);
+}

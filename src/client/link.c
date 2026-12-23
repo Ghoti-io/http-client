@@ -43,6 +43,8 @@
 
 #include "../engine/h1.h"
 #include "../engine/h2.h"
+#include "../proxy/connect.h"
+#include "../proxy/proxy.h"
 #include "link.h"
 #include "retry.h"
 
@@ -71,10 +73,20 @@ void ghcli_link_unref(GHCLI_Link * l) {
     ghcli_engine_destroy(l->engine);
   }
   gcu_allocator_free(c->alloc, l->held);
+  gcu_allocator_free(c->alloc, l->proxy_content);
+  ghttp_headers_destroy(l->proxy_fields);
+  ghcli_way_release(l->way);
   ghcli_url_free(l->url);
   gcu_allocator_free(c->alloc, l);
   // Last: the client may be destroyed once it is.
   (void)gcu_atomic_size_fetch_sub(&c->connections, 1);
+}
+
+// Whether a cause is about whom the connection is with.
+static int is_theirs(GHCLI_Cause cause) {
+  return cause != GHCLI_CAUSE_MEMORY && cause != GHCLI_CAUSE_INTERNAL &&
+      cause != GHCLI_CAUSE_LIMIT && cause != GHCLI_CAUSE_PROXY_REFUSED &&
+      cause != GHCLI_CAUSE_PROXY_AUTH && cause != GHCLI_CAUSE_PROXY;
 }
 
 // Its requests are told, or before there can be any it is kept for the one that waits:
@@ -84,6 +96,13 @@ static void fail(GHCLI_Link * l, GHCLI_Result why, GHCLI_Cause cause,
   if (l->opened) {
     ghcli_engine_fail(l->engine, why, cause);
   } else if (l->cause == GHCLI_CAUSE_NONE) {
+    if (l->forward && l->proxy.failed == 0 && is_theirs(cause)) {
+      l->proxy.failed = ghcli_proxy_chain_count(ghcli_way_chain(l->way));
+    }
+    if (l->proxy.failed > 0 && is_theirs(cause)) {
+      l->proxy.cause = cause;
+      cause = GHCLI_CAUSE_PROXY;
+    }
     l->why = why;
     l->cause = cause;
     l->setting = setting;
@@ -477,12 +496,17 @@ static void on_tls_renegotiation(GNIO_Conn * conn, void * ctx) {
   ghcli_link_renegotiated(ctx);
 }
 
+// Those of servers. None is kept with a proxy.
+static GHCLI_Sessions * sessions_of(const GHCLI_Link * l) {
+  return l->forward || l->client->tls == NULL ? NULL : ghcli_tls_sessions(l->client->tls);
+}
+
 // A server may give a session at any time, so one that comes after a response is kept
 // too.
 static void on_tls_session(GNIO_Conn * conn, void * ctx, GNIO_TlsSession * session) {
   (void)conn;
   GHCLI_Link * l = ctx;
-  GHCLI_Sessions * all = ghcli_tls_sessions(l->client->tls);
+  GHCLI_Sessions * all = sessions_of(l);
   if (all == NULL) {
     gnio_tls_session_release(session);
   } else {
@@ -490,13 +514,7 @@ static void on_tls_session(GNIO_Conn * conn, void * ctx, GNIO_TlsSession * sessi
   }
 }
 
-// Whatever failed may have been a session's doing, so the next connection has none.
-static void fail_tls(GHCLI_Link * l) {
-  GHCLI_Sessions * all = ghcli_tls_sessions(l->client->tls);
-  if (all != NULL) {
-    ghcli_sessions_forget(all, l->tls_number, l->url);
-  }
-  const GHCLI_Cause cause = ghcli_tls_cause(l->tls.failure);
+static void fail_for_tls(GHCLI_Link * l, GHCLI_Cause cause) {
   fail(l,
       cause == GHCLI_CAUSE_MEMORY        ? GHCLI_ERR_OOM
           : cause == GHCLI_CAUSE_INTERNAL ? GHCLI_ERR_INTERNAL
@@ -504,6 +522,15 @@ static void fail_tls(GHCLI_Link * l) {
           : cause == GHCLI_CAUSE_PROTOCOL ? GHCLI_ERR_CORRUPT
                                           : GHCLI_ERR_REFUSED,
       cause, NULL);
+}
+
+// Whatever failed may have been a session's doing, so the next connection has none.
+static void fail_tls(GHCLI_Link * l) {
+  GHCLI_Sessions * all = sessions_of(l);
+  if (all != NULL) {
+    ghcli_sessions_forget(all, l->tls_number, l->url);
+  }
+  fail_for_tls(l, ghcli_tls_cause(l->tls.failure));
 }
 
 static void on_conn_end(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
@@ -532,13 +559,96 @@ static void on_conn_end(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
 
 // ---- Dialing --------------------------------------------------------------------------------------
 
+static GNIO_Result start_dial(GHCLI_Link * l);
+static void fail_begin(GHCLI_Link * l, GNIO_Result result);
+
+// What an HTTP proxy said that did not open the tunnel. Nonzero when that settles it.
+static int hear_proxy(GHCLI_Link * l, GHCLI_Connect * exchange, int whole) {
+  GHCLI_ConnectReport * r = ghcli_connect_report(exchange);
+  l->proxy.auth = r->auth;
+  if (r->status == 0) {
+    return 0;
+  }
+  // It asked who asks and there is an answer, for which this connection was no good. More
+  // than two for each proxy are refusals that do not say so.
+  const size_t most = 2 * ghcli_proxy_chain_count(ghcli_way_chain(l->way));
+  if (r->again && l->dials <= most && ghcli_now_ms() < l->dial_until) {
+    // It did not fail: whatever does so next is no longer its doing.
+    memset(&l->proxy, 0, sizeof l->proxy);
+    memset(&l->report, 0, sizeof l->report);
+    const GNIO_Result dialed = start_dial(l);
+    if (dialed != GNIO_OK) {
+      fail_begin(l, dialed);
+    }
+    return 1;
+  }
+  l->proxy.status = r->status;
+  l->proxy.content_len = r->content_len;
+  l->proxy.content_cut = r->content_cut || !whole;
+  l->proxy_fields = r->fields;
+  l->proxy_content = r->content;
+  r->fields = NULL;
+  r->content = NULL;
+  fail(l, GHCLI_ERR_REFUSED,
+      r->status == 407 ? GHCLI_CAUSE_PROXY_AUTH : GHCLI_CAUSE_PROXY_REFUSED, NULL);
+  return 1;
+}
+
+// A proxy on the way to where it was to go failed.
+static void fail_hop(GHCLI_Link * l, const GNIO_DialReport * report) {
+  const GNIO_DialFailure failure = report->failure;
+  GHCLI_Cause cause = GHCLI_CAUSE_CONNECT;
+  l->proxy.failed = report->hop;
+  if (report->hop_state != NULL &&
+      hear_proxy(l, report->hop_state,
+          failure == GNIO_DIAL_HOP_REFUSED || failure == GNIO_DIAL_HOP_AUTH)) {
+    return;
+  }
+  switch (failure) {
+  case GNIO_DIAL_HOP_REFUSED:
+    l->proxy.socks_reply = report->hop_reply;
+    fail(l, GHCLI_ERR_REFUSED, GHCLI_CAUSE_PROXY_REFUSED, NULL);
+    return;
+  case GNIO_DIAL_HOP_AUTH:
+    fail(l, GHCLI_ERR_REFUSED, GHCLI_CAUSE_PROXY_AUTH, NULL);
+    return;
+  case GNIO_DIAL_HOP_TLS:
+    l->proxy.tls.failure = report->hop_tls_failure;
+    l->proxy.tls.alert_sent = report->hop_tls_alert;
+    l->proxy.tls.alert_received = report->hop_tls_peer_alert;
+    fail_for_tls(l, ghcli_tls_cause(report->hop_tls_failure));
+    return;
+  case GNIO_DIAL_HOP_FAILED:
+    cause = GHCLI_CAUSE_PROTOCOL;
+    break;
+  case GNIO_DIAL_HOP_DEADLINE:
+  case GNIO_DIAL_DEADLINE:
+    fail(l, GHCLI_ERR_IO, GHCLI_CAUSE_TIMEOUT, "connect_ms");
+    return;
+  case GNIO_DIAL_NOT_FOUND:
+  case GNIO_DIAL_TRY_AGAIN:
+  case GNIO_DIAL_RESOLVER:
+    cause = GHCLI_CAUSE_RESOLVE;
+    break;
+  default:
+    break;
+  }
+  fail(l, cause == GHCLI_CAUSE_PROTOCOL ? GHCLI_ERR_CORRUPT : GHCLI_ERR_IO, cause,
+      NULL);
+}
+
 // Why a dial failed, in this library's words.
-static void fail_dial(GHCLI_Link * l, GNIO_Result result, GNIO_DialFailure failure) {
+static void fail_dial(
+    GHCLI_Link * l, GNIO_Result result, const GNIO_DialReport * report) {
   if (result == GNIO_ERR_OOM) {
     fail(l, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);
     return;
   }
-  switch (failure) {
+  if (report->hop > 0) {
+    fail_hop(l, report);
+    return;
+  }
+  switch (report->failure) {
   case GNIO_DIAL_NOT_ALLOWED:
     fail(l, GHCLI_ERR_REFUSED, GHCLI_CAUSE_POLICY, NULL);
     break;
@@ -563,11 +673,12 @@ static void on_dialed(void * user, GNIO_Dial * dial, GNIO_Result result,
   ghcli_link_enter(l);
   l->dial = NULL;
   l->report = *report;
+  l->report.hop_state = NULL; // gone after this
   if (result == GNIO_OK) {
     l->phase = GHCLI_PHASE_SECURING; // on_open comes after the handshake
     take_conn(l, conn);
   } else {
-    fail_dial(l, result, report->failure);
+    fail_dial(l, result, report);
   }
   ghcli_link_leave(l);
   ghcli_link_unref(l);
@@ -588,9 +699,43 @@ int ghcli_link_is_localhost(const GHCLI_Url * u) {
       (len == n || u->host[len - n - 1] == '.');
 }
 
+const char * ghcli_link_host(
+    const GHCLI_Url * u, char room[GHCLI_LITERAL_MAX], size_t * out_len) {
+  if (u->host_kind != GHCLI_HOST_IPV6 || u->host_len + 2 > GHCLI_LITERAL_MAX) {
+    *out_len = u->host_len;
+    return u->host;
+  }
+  room[0] = '[';
+  memcpy(room + 1, u->host, u->host_len);
+  room[u->host_len + 1] = ']';
+  *out_len = u->host_len + 2;
+  return room;
+}
+
+static GCU_Socket_Result address_of(const GHCLI_Url * u, GCU_Socket_Address * out) {
+  return u->host_kind == GHCLI_HOST_IPV6
+      ? gcu_socket_address_ipv6(out, u->address, 0, u->port)
+      : gcu_socket_address_ipv4(out, u->address, u->port);
+}
+
+int ghcli_link_is_allowed(const GHCLI_Url * u, const GNIO_AddressRule * rule) {
+  GCU_Socket_Address one;
+  if (u->host_kind == GHCLI_HOST_NAME) {
+    return !ghcli_link_is_localhost(u) || (rule->allow & GNIO_ADDRESS_LOOPBACK) != 0;
+  }
+  return address_of(u, &one) == GCU_SOCKET_OK && gnio_address_allowed(rule, &one);
+}
+
 static GNIO_Result dial_url(GHCLI_Link * l, const GNIO_DialOptions * o) {
   const GHCLI_Url * u = l->url;
   GNIO_Dialer * dialer = l->client->dialer;
+  if (o->route != NULL) {
+    // The last proxy is told the host as it is written, and nothing is looked up here.
+    char room[GHCLI_LITERAL_MAX];
+    size_t len = 0;
+    const char * host = ghcli_link_host(u, room, &len);
+    return gnio_dial_name(dialer, l->loop, host, len, u->port, o, &l->dial);
+  }
   if (ghcli_link_is_localhost(u)) {
     static const uint8_t v6[16] = {[15] = 1};
     static const uint8_t v4[4] = {127, 0, 0, 1};
@@ -605,19 +750,37 @@ static GNIO_Result dial_url(GHCLI_Link * l, const GNIO_DialOptions * o) {
     return gnio_dial_name(dialer, l->loop, u->host, u->host_len, u->port, o, &l->dial);
   }
   GCU_Socket_Address one;
-  const GCU_Socket_Result made = u->host_kind == GHCLI_HOST_IPV6
-      ? gcu_socket_address_ipv6(&one, u->address, 0, u->port)
-      : gcu_socket_address_ipv4(&one, u->address, u->port);
-  return made == GCU_SOCKET_OK
+  return address_of(u, &one) == GCU_SOCKET_OK
       ? gnio_dial_address(dialer, l->loop, &one, 1, o, &l->dial)
       : GNIO_ERR_INTERNAL;
 }
 
-size_t ghcli_link_tls(
+static const GHCLI_ChainProxy * last_proxy(const GHCLI_Way * way) {
+  const GHCLI_ProxyChain * chain = ghcli_way_chain(way);
+  return ghcli_proxy_chain_at(chain, ghcli_proxy_chain_count(chain) - 1);
+}
+
+const GHCLI_Url * ghcli_link_target(const GHCLI_Route * route) {
+  return route->forward ? last_proxy(route->way)->url : route->url;
+}
+
+size_t ghcli_link_options(
     const GHCLI_Client * c, const GHCLI_Route * route, GNIO_DialOptions * o) {
-  const GHCLI_Url * u = route->url;
-  const size_t number = ghcli_tls_choose(c->tls, route->anonymous ? NULL : u, route->protocol);
-  o->tls = ghcli_tls_endpoint(c->tls, number);
+  const GHCLI_Url * u = ghcli_link_target(route);
+  size_t number = 0;
+  if (route->way != NULL) {
+    o->route = route->forward ? ghcli_way_route_to_last(route->way)
+                              : ghcli_way_route(route->way);
+  }
+  if (u->scheme != GHCLI_SCHEME_HTTPS) {
+    return number;
+  }
+  if (route->forward) {
+    o->tls = ghcli_way_tls(c, u);
+  } else {
+    number = ghcli_tls_choose(c->tls, route->anonymous ? NULL : u, route->protocol);
+    o->tls = ghcli_tls_endpoint(c->tls, number);
+  }
   // Given even where a name is dialed: `localhost` is dialed by its addresses.
   o->tls_host = u->host;
   o->tls_host_len = u->host_len;
@@ -641,6 +804,48 @@ static void fail_begin(GHCLI_Link * l, GNIO_Result r) {
   }
 }
 
+// Dial, or dial again in what is left of the time. Inside a way in.
+static GNIO_Result start_dial(GHCLI_Link * l) {
+  const GHCLI_Client * c = l->client;
+  GNIO_DialOptions o;
+  memset(&o, 0, sizeof o);
+  o.handler.on_open = on_open;
+  o.handler.on_data = on_data;
+  o.handler.on_read_eof = on_read_eof;
+  o.handler.on_drain = on_drain;
+  o.handler.on_end = on_conn_end;
+  o.handler.on_tls_session = on_tls_session;
+  o.handler.on_tls_renegotiation = on_tls_renegotiation;
+  o.ctx = l;
+  o.on_dialed = on_dialed;
+  o.user = l;
+  o.address_rule = l->ruled ? &l->rule : NULL;
+  const uint64_t now = ghcli_now_ms();
+  o.dial_ms = l->dial_until > now ? l->dial_until - now : 1;
+  // Its target is `url` already, the last proxy's when that passes requests on.
+  const GHCLI_Route route = {.url = l->url,
+      .protocol = l->protocol,
+      .anonymous = l->anonymous,
+      .way = l->way,
+      .forward = l->forward};
+  l->tls_number = ghcli_link_options(c, &route, &o);
+  GNIO_TlsSession * session = NULL;
+  GHCLI_Sessions * all = sessions_of(l);
+  if (o.tls != NULL && all != NULL) {
+    session = ghcli_sessions_take(
+        all, l->tls_number, l->url, gnio_clock_unix_s(gnio_clock_system()));
+  }
+  o.session = session;
+  ref(l);
+  l->dials++;
+  const GNIO_Result dialed = dial_url(l, &o);
+  gnio_tls_session_release(session);
+  if (dialed != GNIO_OK) {
+    ghcli_link_unref(l);
+  }
+  return dialed;
+}
+
 GNIO_Result ghcli_link_open(GHCLI_Client * c, GCU_Loop * loop,
     GNIO_PoolPlace * place, const GHCLI_Route * route) {
   GHCLI_Link * l = gcu_allocator_calloc(c->alloc, 1, sizeof *l);
@@ -654,45 +859,27 @@ GNIO_Result ghcli_link_open(GHCLI_Client * c, GCU_Loop * loop,
   l->refs = 1; // the place's
   l->phase = GHCLI_PHASE_CONNECTING;
   l->protocol = route->protocol;
+  l->anonymous = route->anonymous;
+  l->way = ghcli_way_ref(route->way);
+  l->forward = route->forward;
+  if (route->rule != NULL) {
+    l->ruled = 1;
+    l->rule = *route->rule;
+  }
+  const uint64_t now = ghcli_now_ms();
+  const uint64_t most = c->timeouts.connect_ms;
+  l->dial_until = most < GHCLI_NO_DEADLINE - now ? now + most : GHCLI_NO_DEADLINE;
   gcu_loop_op_init(&l->timer, on_timer, l);
   (void)gnio_pool_place_set_data(place, l);
-  if (ghcli_url_resolve(route->url, "", 0, GHCLI_REFERENCE_STRICT, c->alloc, &l->url) !=
-      GHCLI_OK) {
+  if (ghcli_url_resolve(ghcli_link_target(route), "", 0, GHCLI_REFERENCE_STRICT, c->alloc,
+          &l->url) != GHCLI_OK) {
     fail_begin(l, GNIO_ERR_OOM);
     l->removed = 1;
     return GNIO_ERR_OOM;
   }
-  GNIO_DialOptions o;
-  memset(&o, 0, sizeof o);
-  o.handler.on_open = on_open;
-  o.handler.on_data = on_data;
-  o.handler.on_read_eof = on_read_eof;
-  o.handler.on_drain = on_drain;
-  o.handler.on_end = on_conn_end;
-  o.handler.on_tls_session = on_tls_session;
-  o.handler.on_tls_renegotiation = on_tls_renegotiation;
-  o.ctx = l;
-  o.on_dialed = on_dialed;
-  o.user = l;
-  o.address_rule = route->rule;
-  GNIO_TlsSession * session = NULL;
-  if (l->url->scheme == GHCLI_SCHEME_HTTPS) {
-    // The link's own copy of the URL, which stays while it dials.
-    const GHCLI_Route its = {l->url, route->rule, route->protocol, route->anonymous};
-    l->tls_number = ghcli_link_tls(c, &its, &o);
-    GHCLI_Sessions * all = ghcli_tls_sessions(c->tls);
-    if (all != NULL) {
-      session = ghcli_sessions_take(all, l->tls_number, l->url,
-          gnio_clock_unix_s(gnio_clock_system()));
-    }
-    o.session = session;
-  }
   ghcli_link_enter(l);
-  ref(l);
-  const GNIO_Result dialed = dial_url(l, &o);
-  gnio_tls_session_release(session);
+  const GNIO_Result dialed = start_dial(l);
   if (dialed != GNIO_OK) {
-    ghcli_link_unref(l);
     fail_begin(l, dialed);
     l->removed = 1; // The pool does it.
   }

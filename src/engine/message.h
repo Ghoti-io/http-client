@@ -58,6 +58,15 @@ GHTTP_Result ghcli_engine_add_field(const GHCLI_Allocator * allocator,
 GHTTP_Result ghcli_engine_fill(const GHCLI_Allocator * allocator, GHTTP_Request * to,
     const GHCLI_EngineRequest * request, int chunked, int expect);
 
+/** @brief How many elements of the lists in the fields called @p name are @p lower, in any
+ *         case, and how many are not. */
+void ghcli_engine_count_elements(const GHTTP_Headers * fields, const char * name,
+    const char * lower, size_t * out_same, size_t * out_other);
+
+/** @brief Whether a connection goes on after a message of HTTP/1.@p minor with these
+ *         fields (RFC 9112 section 9.3). */
+int ghcli_engine_persists(const GHTTP_Headers * fields, int minor);
+
 #ifdef __cplusplus
 }
 #endif

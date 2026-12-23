@@ -27,7 +27,8 @@
  *     ask [--size N | --stream N] [--expect] [--sum] [--field NAME VALUE]
  *         [--ca FILE] [--cert FILE KEY] [--times N] [--at-once N] [--pause FROM TO]
  *         [--http1 | --http2] [--user NAME PASSWORD] [--old-digest] [--ahead]
- *         [--redirects N] [--as-sent] [--bytes TEXT] METHOD URL
+ *         [--redirects N] [--as-sent] [--bytes TEXT] [--again]
+ *         [--proxy KIND HOST PORT [--proxy-user NAME PASSWORD [--proxy-ahead]]]... METHOD URL
  *
  * `--size` sends N octets of a declared length and `--stream` as many without one; both
  * are the text the servers have as a file. `--sum` adds a trailer, announced in a field. The
@@ -40,8 +41,14 @@
  * `--at-once` makes N each time, and the pause is between the times. `--http1` and `--http2`
  * take no other version. `--field` may be there several times. `--user` is who asks at the
  * URL's origin, `--old-digest` allows MD5, and `--ahead` sends Basic unasked. `--redirects`
- * follows no more than N, and `--as-sent` wants no coding. `text` is the content's first
- * line, when that is short.
+ * follows no more than N, and `--as-sent` wants no coding. `text` is the content's
+ * first line, when that is short. `--again` lets the content that was begun start
+ * over. `--proxy` goes through one, KIND being http, https or socks5, and the next
+ * through one after it; `--proxy-user` is who asks at the last, and `--proxy-ahead`
+ * tells it unasked. A proxy inside TLS is trusted by `--ca` too. Of the proxies there
+ * is how many (`proxies`), the one that failed (`failed`), why (`why`), the status
+ * (`said`) or the reply (`socks`) it refused with, how it was told who asks
+ * (`knows`), and the version of TLS with it (`ptls`).
  */
 
 #include <ghoti.io/http-client/http-client.h>
@@ -155,6 +162,12 @@ static void on_room(void * user, GHCLI_Request * r) {
   }
 }
 
+static int on_rewind(void * user, GHCLI_Request * r) {
+  (void)r;
+  ((Ask *)user)->sent = 0;
+  return 1;
+}
+
 static void on_end(void * user, GHCLI_Request * r, const GHCLI_End * end) {
   (void)r;
   Ask * a = user;
@@ -219,6 +232,9 @@ int main(int argc, char ** argv) {
   GHCLI_Field fields[FIELDS_MAX];
   GHCLI_Credential who;
   memset(&who, 0, sizeof who);
+  GHCLI_Proxy proxies[GHCLI_PROXIES_MAX];
+  size_t proxy_count = 0;
+  memset(proxies, 0, sizeof proxies);
   GHCLI_RedirectPolicy redirect;
   ghcli_redirect_policy_default(&redirect);
   o.redirect = &redirect;
@@ -226,6 +242,7 @@ int main(int argc, char ** argv) {
   const char * cert = NULL;
   const char * key = NULL;
   int times = 1;
+  int again = 0;
   int at_once = 1;
   int from = 0;
   int to = 0;
@@ -264,6 +281,24 @@ int main(int argc, char ** argv) {
       who.allow_old_digest = 1;
     } else if (strcmp(argv[i], "--ahead") == 0) {
       who.ahead = 1;
+    } else if (strcmp(argv[i], "--proxy") == 0 && i + 3 < argc &&
+        proxy_count < GHCLI_PROXIES_MAX) {
+      GHCLI_Proxy * p = &proxies[proxy_count++];
+      p->kind = strcmp(argv[i + 1], "socks5") == 0 ? GHCLI_PROXY_SOCKS5
+          : strcmp(argv[i + 1], "https") == 0      ? GHCLI_PROXY_HTTPS
+                                                   : GHCLI_PROXY_HTTP;
+      p->host = argv[i + 2];
+      p->port = (uint16_t)atoi(argv[i + 3]);
+      i += 3;
+    } else if (strcmp(argv[i], "--proxy-user") == 0 && i + 2 < argc && proxy_count > 0) {
+      GHCLI_Proxy * p = &proxies[proxy_count - 1];
+      p->username = argv[++i];
+      p->password = argv[++i];
+      p->allow_old_digest = p->kind != GHCLI_PROXY_SOCKS5;
+    } else if (strcmp(argv[i], "--proxy-ahead") == 0 && proxy_count > 0) {
+      proxies[proxy_count - 1].ahead = 1;
+    } else if (strcmp(argv[i], "--again") == 0) {
+      again = 1;
     } else if (strcmp(argv[i], "--redirects") == 0 && i + 1 < argc) {
       redirect.count = (uint32_t)atoi(argv[++i]);
     } else if (strcmp(argv[i], "--bytes") == 0 && i + 1 < argc) {
@@ -298,12 +333,14 @@ int main(int argc, char ** argv) {
   config.timeouts.request_ms = 20000;
   GHCLI_Client * client = NULL;
   GCU_Loop * loop = NULL;
+  GHCLI_ProxyChain * chain = NULL;
   o.method = argv[i];
   o.handler = (GHCLI_RequestHandler){.on_interim = on_interim,
       .on_head = on_head,
       .on_content = on_content,
       .on_trailers = on_trailers,
       .on_room = on_room,
+      .on_rewind = again ? on_rewind : NULL,
       .on_end = on_end};
   GHCLI_Result r =
       ghcli_url_parse(argv[i + 1], strlen(argv[i + 1]), NULL, &url);
@@ -315,6 +352,9 @@ int main(int argc, char ** argv) {
           (ghcli_credentials_create(NULL, &config.credentials) != GHCLI_OK ||
               ghcli_credentials_add(config.credentials, &who) != GHCLI_OK)) ||
       !set_tls(&config.tls, url, ca, cert, key) ||
+      (proxy_count > 0 &&
+          ghcli_proxy_chain_create(NULL, proxies, proxy_count, &chain) != GHCLI_OK) ||
+      (config.proxy = chain, 0) ||
       gcu_loop_create(&loop, NULL) != GCU_LOOP_OK ||
       (r = ghcli_client_create(&config, &client, &problem)) != GHCLI_OK) {
     fprintf(stderr, "ask: %s\n", problem != NULL ? problem : ghcli_result_string(r));
@@ -368,17 +408,22 @@ int main(int argc, char ** argv) {
   (void)gcu_loop_destroy(loop);
   ghcli_url_free(url);
   ghcli_credentials_release(config.credentials);
+  ghcli_proxy_chain_release(chain);
   a.text[strcspn(a.text, "\n\t")] = '\0';
   printf("status=%d\tversion=%u\tcause=%s\tphase=%s\tprocessed=%d\tbytes=%" PRIu64
          "\thash=%016" PRIx64 "\tinterim=%d\tstopped=%d\tread=%s\tserver=%s"
          "\ttls=%04x\tresumed=%d\tshown=%d\tfailure=%d\talert=%u"
          "\tsame=%d\treused=%d\tattempts=%d\tauth=%s"
+         "\tproxies=%zu\tfailed=%zu\twhy=%s\tsaid=%d\tsocks=%d\tknows=%s\tptls=%04x"
          "\tredirects=%u\tdecoded=%d\ttext=%s\n",
       a.status, a.version, ghcli_cause_string(a.end.cause), ghcli_phase_string(a.end.phase),
       (int)a.end.processed, a.bytes, a.hash, a.interim, a.stopped, a.read, a.server,
       (unsigned)a.end.tls.version, a.end.tls.resumed,
       a.end.tls.client_auth == GTLS_CLIENT_AUTH_AUTHENTICATED,
       (int)a.end.tls.failure, a.end.tls.alert_received, same, reused, attempts,
-      ghcli_auth_scheme_string(a.end.auth), (unsigned)a.end.redirects, a.decoded, a.text);
+      ghcli_auth_scheme_string(a.end.auth), a.end.proxy.count, a.end.proxy.failed,
+      ghcli_cause_string(a.end.proxy.cause), a.end.proxy.status, a.end.proxy.socks_reply,
+      ghcli_auth_scheme_string(a.end.proxy.auth), (unsigned)a.end.proxy.tls.version,
+      (unsigned)a.end.redirects, a.decoded, a.text);
   return 0;
 }

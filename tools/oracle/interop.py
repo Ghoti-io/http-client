@@ -139,6 +139,11 @@ PLAIN = ["nginx", "apache2", "go", "go/other", "caddy", "httpbin", "http-server"
 # HTTP/2: the environment's name for the port. All but the last over TLS.
 H2 = {"nginx/h2": "NGINX_H2_PORT", "apache2/h2": "APACHE_H2_PORT", "go/h2": "GO_H2_PORT",
       "nghttpd/h2": "NGHTTPD_PORT", "nghttpd/plain": "NGHTTPD_PLAIN_PORT"}
+# The proxies: the environment's name for the port, and how each is spoken with.
+PROXIES = {"squid": ("SQUID_PORT", "http"), "squid/basic": ("SQUID_BASIC_PORT", "http"),
+           "squid/digest": ("SQUID_DIGEST_PORT", "http"), "squid/tls": ("SQUID_TLS_PORT", "https"),
+           "tinyproxy": ("TINYPROXY_PORT", "http"), "dante": ("DANTE_PORT", "socks5"),
+           "microsocks": ("MICROSOCKS_PORT", "socks5")}
 # The TLS servers: serve's words, without the port.
 TLS = [p + "/" + c for p in ("openssl", "gnutls")
        for c in ("server", "server+12", "server+asks", "server+12+asks", "other",
@@ -242,6 +247,80 @@ def h2_cases(big):
     add("nghttpd/plain", "a file", ["--http2"] + get, small)
     add("http-server", "40 at once", ["--http2", "--at-once", "40", "GET", "@/whoami"],
         dict(ok, same="40"))
+    return out
+
+
+def proxy_cases(big):
+    """Through proxies. The peer is the first one; a word NAME% is where NAME listens."""
+    ok = {"cause": "none", "processed": "2", "status": "200", "failed": "0"}
+    small = dict(ok, **content(b"hello\n"))
+    large = dict(ok, **content(big))
+    root = ["--ca", "/certs/root.der"]
+    plain = ["GET", "http://127.0.0.1:nginx%/small.txt"]
+    secure = ["GET", "https://127.0.0.1:nginx/h2%/small.txt"]
+    here = "://127.0.0.1:%d/"
+    out = []
+
+    def by(*names, who=None):
+        args = list(root)
+        for n in names:
+            args += ["--proxy", PROXIES[n][1], "127.0.0.1", n + "%"]
+            if who or n in ("squid/basic", "squid/digest", "tinyproxy", "microsocks"):
+                args += ["--proxy-user", *(who or ("a", "b"))]
+        return args
+
+    def add(names, name, args, wanted, **more):
+        names = names.split()
+        out.append((names[0], "%s: %s" % (" then ".join(names), name),
+                    by(*names, **more) + args, dict({"proxies": str(len(names))}, **wanted)))
+    knows = {"squid/basic": "basic", "squid/digest": "digest", "tinyproxy": "basic"}
+    for p in PROXIES:
+        # Of a tunnel that was opened nothing is told.
+        told = {"knows": knows.get(p, "none"), "ptls": "0304" if p == "squid/tls" else "0000"}
+        add(p, "http:", plain, dict(small, version="1", **told))
+        add(p, "https:, and HTTP/2 inside", secure, dict(small, version="2", tls="0304"))
+        add(p, "https:, and HTTP/1.1 inside", ["--http1"] + secure,
+            dict(small, version="1", tls="0304"))
+        for scheme, where in (("http", "apache2"), ("https", "apache2/h2")):
+            add(p, scheme + ": a large file", ["GET", "%s://127.0.0.1:%s%%/big.bin" % (scheme, where)],
+                large)
+            # tinyproxy closes on content it has not asked for, and its 407 is lost.
+            add(p, scheme + ": an upload comes back",
+                ["--proxy-ahead" if p == "tinyproxy" else "--again", "--size", str(BIG), "POST", "%s://127.0.0.1:%s%%/cgi/echo" % (scheme, where)], large)
+        add(p, "https:, 20 at once", ["--at-once", "20"] + secure, dict(small, same="20"))
+        add(p, "the connection is kept", ["--times", "10"] + secure,
+            dict(small, same="10", reused="9"))
+        add(p, "a certificate of another name",
+            ["GET", "https://127.0.0.1:openssl/other%/small.txt"],
+            {"status": "0", "cause": "cert-name", "failed": "0"})
+        if p in knows or p == "microsocks":
+            add(p, "a wrong password", secure,
+                {"status": "0", "cause": "proxy-auth", "failed": "1", "bytes": "0",
+                 "said": "0" if p == "microsocks" else "407"} if p != "tinyproxy" else
+                # It asks with a 407 and refuses with a 401.
+                {"status": "0", "cause": "proxy-refused", "failed": "1", "said": "401"},
+                who=("a", "c"))
+            add(p, "a wrong password, http:", plain,
+                {"status": "0", "cause": "proxy-auth", "failed": "1", "bytes": "0"}
+                if p != "tinyproxy" else {"status": "401", "cause": "none", "failed": "0"},
+                who=("a", "c"))
+    no = {"status": "0", "bytes": "0", "cause": "proxy-refused", "failed": "1"}
+    add("squid", "a place it refuses", ["GET", "https" + here % 9], dict(no, said="403"))
+    # An http: request is the proxy's to answer.
+    add("squid", "a place it refuses, http:", ["GET", "http" + here % 9],
+        {"status": "403", "cause": "none", "failed": "0"})
+    add("dante", "a place it refuses", ["GET", "http" + here % 9], dict(no, socks="2"))
+    add("squid", "where nobody is", ["GET", "https" + here % 1], dict(no, said="503"))
+    add("dante", "where nobody is", ["GET", "https" + here % 1], dict(no, socks="5"))
+    for names in ("squid dante", "dante squid/tls", "squid/tls microsocks", "microsocks squid/digest",
+                  "squid/tls dante squid/tls", "tinyproxy dante squid/basic microsocks"):
+        add(names, "http:", plain, small)
+        add(names, "https:", secure, dict(small, version="2", tls="0304"))
+        add(names, "a large file", ["GET", "https://127.0.0.1:apache2/h2%/big.bin"], large)
+    add("squid dante", "the second refuses", ["GET", "http" + here % 9],
+        dict(no, failed="2", socks="2"))
+    add("dante squid", "the second refuses", ["GET", "https" + here % 9],
+        dict(no, failed="2", said="403"))
     return out
 
 
@@ -459,10 +538,21 @@ def follow(box, servers, port, other):
 SAYS = {"caddy": "Caddy", "httpbin": "gunicorn", "nginx": "nginx/", "apache2": "Apache/", "go": "go1.", "nghttpd": "nghttpd"}
 
 
-def ask(box, peer, args, port):
+def fill(word, ports):
+    """NAME% in a word is the port of NAME."""
+    head, percent, rest = word.partition("%")
+    if not percent:
+        return word
+    before, colon, name = head.rpartition(":")
+    return before + colon + str(ports[name]) + rest
+
+
+def ask(box, peer, args, port, ports):
     scheme = "https" if peer in TLS or peer in H2 and peer != "nghttpd/plain" else "http"
     args = [a.replace("@", "%s://127.0.0.1:%d" % (scheme, port), 1) if a.startswith("@") else a
             for a in args]
+    if peer in PROXIES:
+        args = [fill(a, ports) for a in args]
     out = run("exec", box, ARGS.ask, *args).decode()
     return dict(p.split("=", 1) for p in out.rstrip("\n").split("\t"))
 
@@ -479,7 +569,7 @@ def main():
                        *args).decode().strip()
             started.append(name)
             return name
-        names = PLAIN + list(H2) + TLS
+        names = PLAIN + list(H2) + TLS + list(PROXIES)
         ports = dict(zip(names, free_ports(len(names))))
         servers = [start("-e", "NGINX_PORT=%d" % ports["nginx"],
                          "-e", "APACHE_PORT=%d" % ports["apache2"],
@@ -488,6 +578,8 @@ def main():
                          "-e", "CADDY_PORT=%d" % ports["caddy"],
                          "-e", "HTTPBIN_PORT=%d" % ports["httpbin"],
                          *[x for name, env in H2.items()
+                           for x in ("-e", "%s=%d" % (env, ports[name]))],
+                         *[x for name, (env, _) in PROXIES.items()
                            for x in ("-e", "%s=%d" % (env, ports[name]))],
                          "-e", "TLS_SERVERS=" + " ".join(
                              "%s:%d" % (p, ports[p]) for p in TLS),
@@ -500,16 +592,19 @@ def main():
         for name, port in ports.items():
             wait_for(port, name)
         table = cases(big) + h2_cases(big) + tls_cases() + content_cases(big)
+        table += proxy_cases(big)
         table.append(("go/other", "it is there", ["GET", "@/hints"], {"status": "200"}))
         done, failed = follow(box, servers[0], ports["go"], ports["go/other"])
         for peer, name, args, wanted in table:
             done += 1
-            got = ask(box, peer, args, ports[peer])
+            got = ask(box, peer, args, ports[peer], ports)
             wrong = ["%s is %r, not %r" % (k, got.get(k), v)
                      for k, v in wanted.items() if not (
                          int(got.get(k, -1)) in v if isinstance(v, range)
                          else got.get(k) == v)]
-            if not got["server"].startswith(SAYS.get("" if peer in TLS else peer.split("/")[0], "")):
+            if peer in PROXIES:
+                pass  # The case says what came, and nobody answers where a proxy refuses.
+            elif not got["server"].startswith(SAYS.get("" if peer in TLS else peer.split("/")[0], "")):
                 wrong.append("server is %r" % got["server"])
             failed += bool(wrong)
             print("interop: %s: %s: %s" % (
@@ -519,9 +614,9 @@ def main():
             started.remove(c)
         for peer in ports:
             args = next(a for p, _, a, _ in table if p == peer)
-            got = ask(box, peer, args, ports[peer])
+            got = ask(box, peer, args, ports[peer], ports)
             done += 1
-            if got["cause"] != "connect":
+            if got["why" if peer in PROXIES else "cause"] != "connect":
                 failed += 1
                 print("interop: %s: a case passes without its server: %r" % (peer, got))
     finally:

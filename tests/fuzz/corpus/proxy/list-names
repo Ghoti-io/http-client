@@ -1,0 +1,2 @@
+1http://a.b.example:81/
+*.b.example:80, .example:81

@@ -1,0 +1,4 @@
+ HTTP/1.1 101 Other
+Upgrade: x
+Connection: upgrade
+

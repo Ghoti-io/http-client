@@ -1105,7 +1105,7 @@ plant h1-limit-misnamed src/engine/h1.c testH1 \
     '      setting = "max_response_fields";' \
     '      setting = "max_response_head_bytes";'
 
-plant h1-close-unread src/engine/h1.c testH1 \
+plant h1-close-unread src/engine/message.c testH1 \
   'H1Persistence.IsWhatTheResponseSays @ h1-persist' \
     '  return no == 0 && (minor >= 1 || yes > 0);' \
     '  return minor >= 1 || (no == 0 && yes > 0);'
@@ -1479,8 +1479,8 @@ plant client-protocol-unread src/client/request.c testClient_h2 \
 
 plant key-without-the-protocol src/client/lane.c testClient_h2 \
   'ClientVersion.WithoutTlsIsHttp2OnlyWhenToldSo @ key-protocol' \
-    '  Partition partition = {0, 0, (uint32_t)route->protocol};' \
-    '  Partition partition = {0, 0, 0};'
+    '      0, 0, (uint32_t)route->protocol, route->forward ? 1u : 0u};' \
+    '      0, 0, 0, route->forward ? 1u : 0u};'
 
 plant old-version-unheard src/client/request.c testClient_h2 \
   'ClientVersion.AServerThatWantsTheOldOneIsRemembered @ old-version-asked-for' \
@@ -1605,7 +1605,7 @@ plant client-localhost-any-suffix src/client/link.c testClient \
 # The address rule never reaches the dial.
 plant client-rule-not-passed src/client/link.c testClient \
   'ClientPlaces.ARuleRefusesWhateverLeadsToThisMachine @ rule-applied' \
-    '  o.address_rule = route->rule;' \
+    '  o.address_rule = l->ruled ? &l->rule : NULL;' \
     '  o.address_rule = NULL;'
 
 # The rule of a request is not applied.
@@ -1733,11 +1733,11 @@ plant pool-never-reused src/client/link.c testClient_pool \
 # Requests for two hosts at one address share a connection.
 plant pool-key-any-host src/client/lane.c testClient_pool \
   'ClientPool.OnlyWhatGoesToTheSamePlaceByTheSameRuleSharesOne @ key-host' \
-    '  const char * host = u->host;
-  size_t host_len = u->host_len;
+    '  const char * host = ghcli_link_host(u, room, &host_len);
 ' \
-    '  const char * host = "any.test";
-  size_t host_len = 8;
+    '  const char * host = ghcli_link_host(u, room, &host_len);
+  host = "any.test";
+  host_len = 8;
 '
 
 # A request under an address rule rides on a connection made without one.
@@ -1995,8 +1995,8 @@ plant client-fetch-past-the-handshake src/client/tls.c testClient_tls \
 # Sessions are kept and not offered.
 plant client-session-unused src/client/link.c testClient_tls \
   'ClientSessions.TheNextConnectionResumes @ session-resumed' \
-    '    o.session = session;' \
-    '    o.session = NULL;'
+    '  o.session = session;' \
+    '  o.session = NULL;'
 
 # A session is kept for a port, whatever the host.
 plant client-session-any-host src/client/sessions.c testClient_tls \
@@ -2401,7 +2401,7 @@ plant auth-session-cnonce src/auth/credentials.c testAuth \
 
 plant auth-domain-ignored src/auth/credentials.c testAuth \
   'Credentials.DigestGoesWhereItsDomainSays @ digest-domain' \
-    'if (domain == NULL || domain[' \
+    'if (domain == NULL || ask->proxy || domain[' \
     'if (domain == NULL || domain[0] != 1 || domain['
 
 plant auth-aged-anyway src/auth/credentials.c testAuth \
@@ -2452,28 +2452,26 @@ plant auth-never-answered src/client/request.c testClient_auth \
     'head->status != 401 || r->own_answer' \
     'head->status != 407 || r->own_answer'
 
-plant auth-answered-twice src/client/request.c testClient_auth \
+plant auth-answered-twice src/auth/credentials.c testClient_auth \
   'ClientAuth.AWrongAnswerIsNotRepeated @ refused-told' \
-    '  if (result == GHCLI_OK && (!r->answered || aged)) {
-    const GHCLI_AuthAsk ask = ask_of(r);
+    '  if (!t->answered || aged) {
     result = ghcli_credentials_choose(
-        store_of(r), &ask, &c, &r->answer, r->answered, &r->space);' \
-    '  if (result == GHCLI_OK && (r->attempts < 5 || aged)) {
-    const GHCLI_AuthAsk ask = ask_of(r);
+        store, ask, challenges, &t->answer, t->answered, &t->space);' \
+    '  if (t->answered < 5 || aged) {
     static const GHCLI_AuthAnswer nothing = {0};
     result = ghcli_credentials_choose(
-        store_of(r), &ask, &c, &nothing, 0, &r->space);'
+        store, ask, challenges, &nothing, 0, &t->space);'
 
-plant auth-refused-sent-ahead src/client/request.c testClient_auth \
+plant auth-refused-sent-ahead src/auth/credentials.c testClient_auth \
   'ClientAuth.AWrongAnswerIsNotRepeated @ refused-forgotten' \
-    '    ghcli_credentials_refuse(store_of(r), &r->answer);
+    '    ghcli_credentials_refuse(store, &t->answer);
 ' \
     ''
 
-plant auth-aged-forever src/client/request.c testClient_auth \
+plant auth-aged-forever src/auth/credentials.c testClient_auth \
   'ClientAuth.DigestIsRenewedOnceWhenItsNonceHasAged @ aged-once' \
-    'r->answered && !r->renewed &&' \
-    'r->answered && r->attempts < 9 &&'
+    't->answered && !t->renewed &&' \
+    't->answered && t->renewed < 9 &&'
 
 plant auth-proof-unread src/client/request.c testClient_auth \
   'ClientAuth.AServerThatCannotProveItselfFailsIt @ proof-looked-at' \
@@ -2543,9 +2541,11 @@ plant auth-memory-told-as-policy src/client/request.c testClient_auth \
 
 plant auth-answer-leaked src/client/request.c testClient_auth \
   'ClientAuth.EveryAllocationMayFail @ auth-memory-leak' \
-    '  ghcli_auth_answer_clear(&r->answer);
+    '  ghcli_auth_answer_clear(&r->who.answer);
+  ghcli_auth_answer_clear(&r->proxy_who.answer);
   ghcli_credentials_release(r->given);' \
-    '  ghcli_credentials_release(r->given);'
+    '  ghcli_auth_answer_clear(&r->proxy_who.answer);
+  ghcli_credentials_release(r->given);'
 
 plant fuzz-decode-ratio src/decode/decode.c fuzz-replay \
   'no more than the ratio' \
@@ -2561,6 +2561,189 @@ plant fuzz-challenge-injection src/auth/credentials.c fuzz-replay \
   'an answer is a field value' \
     '  add_quoted(t, "realm", s->realm);' \
     '  add_quoted(t, "realm\r\nX", s->realm);'
+
+# ---- Proxies ---------------------------------------------------------------------
+
+plant proxy-url-zero src/proxy/chain.c testProxy \
+  'ProxyChain.WhoAsksInAUrl @ proxy-url-zero' \
+    '    if (c == '\''\0'\'') {
+      return NULL;
+    }
+' \
+    ''
+
+plant proxy-none-suffix src/proxy/rules.c testProxy \
+  'ProxyRules.NamesThatAreExcepted @ proxy-none-suffix' \
+    '      (len == n || host[len - n - 1] == '\''.'\'');' \
+    '      len >= n;'
+
+plant proxy-none-bits src/proxy/rules.c testProxy \
+  'ProxyRules.NetworksThatAreExcepted @ proxy-none-bits' \
+    '>> (8 - rest)) == 0' \
+    '>> 8) == 0'
+
+plant proxy-env-cgi src/proxy/rules.c testProxy \
+  'ProxyEnvironment.TheOneThatARequestMaySetIsNotRead @ proxy-env-cgi' \
+    '.http = getenv("http_proxy"),' \
+    '.http = variable("http_proxy", "HTTP_PROXY"),'
+
+plant connect-used src/proxy/connect.c testConnect \
+  'Connect.ASuccessOpensAndNothingAfterItIsTouched @ connect-used' \
+    '      *out_used = off;' \
+    '      *out_used = len;'
+
+plant connect-content-bound src/proxy/connect.c testConnect \
+  'Connect.WhatIsKeptOfItIsBounded @ connect-content-bound' \
+    '  const size_t n = len < room ? len : room;' \
+    '  const size_t n = len + 0 * room;'
+
+plant connect-interims src/proxy/connect.c testConnect \
+  'Connect.InterimsAreCounted @ connect-interims' \
+    '++c->interims > INTERIMS_MAX' \
+    '++c->interims > 1000'
+
+plant connect-again src/proxy/connect.c testConnect \
+  'Connect.ANonceMayAgeOnce @ connect-again' \
+    '  c->talk.answered = 1;
+' \
+    ''
+
+plant connect-learns src/proxy/connect.c testConnect \
+  'Connect.DigestIsOfTheTunnelAndItsNonceAges @ connect-learns' \
+    'fields, "proxy-authentication-info");' \
+    'fields, "authentication-info");'
+
+plant proxy-forward-key src/client/lane.c testClient_proxy \
+  'ClientForward.AsAServerItHasOtherConnections @ proxy-forward-key' \
+    'route->forward ? 1u : 0u};' \
+    '0u};'
+
+plant proxy-407-told src/client/request.c testClient_proxy \
+  'ClientForward.A407ThatCannotBeAnsweredIsNoResponse @ proxy-407' \
+    'head->status == 407 && r->route.forward' \
+    'head->status == 407 && r->route.forward > 1'
+
+plant proxy-407-unbounded src/client/request.c testClient_proxy \
+  'ClientForward.HowMuchOfARefusalIsKept @ proxy-407-bound' \
+    '  const size_t n = len < room ? len : room;' \
+    '  const size_t n = len + 0 * room;'
+
+plant proxy-trace src/client/request.c testClient_proxy \
+  'ClientForward.ATraceSaysNothingOfWhoAsks @ proxy-trace' \
+    '  return trace ? NULL : passer(r)->store;' \
+    '  return trace > 1 ? NULL : passer(r)->store;'
+
+plant proxy-localhost-open src/client/request.c testClient_proxy \
+  'ClientForward.PastAProxyThisMachineIsAnother @ proxy-localhost-open' \
+    '(r->route.way == NULL && is_here(u))' \
+    'is_here(u)'
+
+plant proxy-secret-inside src/client/request.c testClient_proxy \
+  'ClientTunnel.TlsIsWithTheServerAndTheProxySeesItsPlace @ proxy-secret-inside' \
+    '  if (result == GHCLI_OK && r->route.forward) {
+    const GHCLI_AuthAsk ask = proxy_ask_of(r);
+    result = ghcli_auth_say(' \
+    '  if (result == GHCLI_OK && r->route.way != NULL) {
+    const GHCLI_AuthAsk ask = proxy_ask_of(r);
+    result = ghcli_auth_say(' \
+    '  if (r->route.forward && r->proxy_who.answer.value != NULL) {' \
+    '  if (r->proxy_who.answer.value != NULL) {'
+
+plant proxy-refusal-opens src/proxy/connect.c testClient_proxy \
+  'ClientTunnel.WhatAProxySaysInsteadIsNeverTheServers @ proxy-refusal' \
+    '  if (status < 300) {' \
+    '  if (status < 500) {'
+
+plant proxy-407-inside src/client/request.c testClient_proxy \
+  'ClientTunnel.A407FromTheServerIsAResponse @ proxy-407-inside' \
+    'head->status == 407 && r->route.forward' \
+    'head->status == 407 && r->route.way != NULL'
+
+plant proxy-redial-never src/client/link.c testClient_proxy \
+  'ClientTunnel.WhoAsksMayNeedAnotherConnection @ proxy-redial' \
+    'r->again && l->dials <= most' \
+    'r->again && l->dials < most / 2'
+
+plant proxy-redial-blame src/client/link.c testClient_proxy \
+  'ClientTunnel.AProxyThatAskedIsNotToBlameForTheServer @ proxy-redial-blame' \
+    '    memset(&l->proxy, 0, sizeof l->proxy);
+' \
+    ''
+
+plant proxy-redial-unbounded src/client/link.c testClient_proxy \
+  'ClientTunnel.AProxyThatAsksForGoodIsGivenUp @ proxy-redial-bound' \
+    'l->dials <= most' \
+    'l->dials <= 9 * most'
+
+plant proxy-local-lookup src/client/link.c testClient_proxy \
+  'ClientSocks.ANameIsLookedUpByTheProxy @ proxy-local-lookup' \
+    '  if (o->route != NULL) {' \
+    '  if (o->route != NULL && !ghcli_link_is_localhost(u)) {'
+
+plant proxy-absolute-inside src/client/request.c testClient_proxy \
+  'ClientSocks.ANameIsLookedUpByTheProxy @ proxy-absolute-inside' \
+    '->kind != GHCLI_PROXY_SOCKS5;' \
+    '->kind != GHCLI_PROXY_HTTPS;'
+
+plant proxy-whose-tls src/client/link.c testClient_proxy \
+  'ClientTlsProxy.IsCheckedLikeAServer @ proxy-whose-tls' \
+    '    if (l->forward && l->proxy.failed == 0' \
+    '    if (l->forward > 1 && l->proxy.failed == 0'
+
+plant proxy-identity src/proxy/way.c testClient_proxy \
+  'ClientTlsProxy.IsShownOnlyWhatIsForProxies @ proxy-identity' \
+    'c->proxy_tls ? url : NULL, GHCLI' \
+    'url, GHCLI'
+
+plant proxy-key src/client/lane.c testClient_proxy \
+  'ClientProxies.AConnectionIsForItsOwnWay @ proxy-key' \
+    '  (void)ghcli_link_options(client, route, &o);
+' \
+    '  (void)ghcli_link_options(client, route, &o);
+  o.route = NULL;
+'
+
+plant proxy-ways-unbounded src/proxy/way.c testClient_proxy \
+  'ClientProxies.MoreChainsThanAreRemembered @ proxy-ways-bound' \
+    '> GHCLI_WAYS_MAX' \
+    '> 1000'
+
+plant proxy-past-any-rule src/client/request.c testClient_proxy \
+  'ClientProxyRule.AnAddressRuleNeedsLeaveToGoThroughOne @ proxy-rule' \
+    '(!c->proxy_past_rule || !ghcli' \
+    '(!ghcli'
+
+plant proxy-rule-literal src/client/request.c testClient_proxy \
+  'ClientProxyRule.AnAddressRuleNeedsLeaveToGoThroughOne @ proxy-rule-literal' \
+    '(!c->proxy_past_rule || !ghcli_link_is_allowed(r->url, &r->rule))' \
+    '!c->proxy_past_rule'
+
+plant proxy-field src/client/request.c testClient_proxy \
+  'ClientProxyRule.WhatIsForAProxyIsNoField @ proxy-field' \
+    ' ||
+        is_named(f, "proxy-authorization")) {' \
+    ') {'
+
+plant proxy-way-leaked src/client/request.c testClient_proxy \
+  'ClientProxyMemory.EveryAllocationMayFail @ proxy-leak' \
+    '  ghcli_way_release(r->route.way);
+' \
+    ''
+
+plant fuzz-proxy-url src/proxy/chain.c fuzz-replay \
+  'read again it is the same' \
+    '      c = (char)(high * 16 + low);' \
+    '      c = (char)(high * 16 + low + 1);'
+
+plant fuzz-proxy-list src/proxy/rules.c fuzz-replay \
+  'a list is its members' \
+    'static const char between[] = ", \t\r\n";' \
+    'static const char between[] = " \t\r\n";'
+
+plant fuzz-connect-cut src/proxy/connect.c fuzz-replay \
+  'an answer means the same however it is cut' \
+    '    memcpy(all + r->content_len, data, n);' \
+    '    memcpy(all, data, n);'
 
 # ---- Redirects -------------------------------------------------------------------
 

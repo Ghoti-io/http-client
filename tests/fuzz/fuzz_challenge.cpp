@@ -133,7 +133,7 @@ void Answer(const GHCLI_Challenges & c, const GHTTP_Headers * fields) {
     Require(std::any_of(told, told + count,
                 [&](const GHCLI_Challenge & t) { return t.scheme == a.scheme; }),
         "an answer is to what was asked");
-    const GHCLI_Result r = ghcli_credentials_learn(s, &a, fields);
+    const GHCLI_Result r = ghcli_credentials_learn(s, &a, fields, "authentication-info");
     Require(r == GHCLI_OK || r == GHCLI_ERR_CORRUPT, "what follows it is read");
   }
   ghcli_auth_answer_clear(&a);

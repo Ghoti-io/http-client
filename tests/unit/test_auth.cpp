@@ -519,7 +519,7 @@ TEST(Credentials, AServerProvesItselfAndGivesTheNextNonce) {
   t.add(t.credential("a", "b"));
   auto learn = [&](const std::string & info) {
     Fields f("Authentication-Info", {info});
-    return ghcli_credentials_learn(t.s, &t.answer, f.h);
+    return ghcli_credentials_learn(t.s, &t.answer, f.h, "authentication-info");
   };
   const std::string s = t.challenged({DIGEST});
   const std::string same = "cnonce=" + part(s, "cnonce") + ", nc=00000001, qop=auth, ";
@@ -577,7 +577,7 @@ TEST(Credentials, EveryAllocationMayFail) {
     r = r ? r : ghcli_challenges_read(asked.h, "www-authenticate", &memory.allocator, &c);
     r = r ? r : ghcli_credentials_choose(s, &ask, &c, &a, 0, &space);
     r = r ? r : ghcli_credentials_answer(s, &ask, space, &memory.allocator, &a);
-    r = r ? r : ghcli_credentials_learn(s, &a, info.h);
+    r = r ? r : ghcli_credentials_learn(s, &a, info.h, "authentication-info");
     whole = r == GHCLI_OK;
     EXPECT_TRUE(whole || r == GHCLI_ERR_OOM) << at << " " << r;
     EXPECT_TRUE(!whole || a.value != nullptr);

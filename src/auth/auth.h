@@ -169,6 +169,7 @@ typedef struct GHCLI_AuthAsk {
   int streams; ///< Its content is not at hand,
   const uint8_t * body; ///< and here it is.
   size_t body_len;
+  int proxy; ///< `url` is a proxy, all of which is one place (RFC 7616 section 3.8).
 } GHCLI_AuthAsk;
 
 /** What a request says. All zero is nothing. */
@@ -210,10 +211,29 @@ GHCLI_Result ghcli_credentials_choose(GHCLI_Credentials * store,
 /** An answer was refused for good: it is not sent unasked again. */
 void ghcli_credentials_refuse(GHCLI_Credentials * store, const GHCLI_AuthAnswer * answer);
 
-/** Take what `Authentication-Info` says: a new nonce, and the proof that the server knows
- *  the password. ::GHCLI_ERR_CORRUPT when that is wrong. */
+/** Take what `Authentication-Info` says, or whatever the field is called, in lower case: a
+ *  new nonce, and the proof that the server knows the password. ::GHCLI_ERR_CORRUPT when
+ *  that is wrong. */
 GHCLI_Result ghcli_credentials_learn(GHCLI_Credentials * store,
-    const GHCLI_AuthAnswer * answer, const GHTTP_Headers * fields);
+    const GHCLI_AuthAnswer * answer, const GHTTP_Headers * fields, const char * name);
+
+// ---- One who asks ------------------------------------------------------------------------
+
+/** What passes between a request and one server or proxy. All zero is the beginning. */
+typedef struct GHCLI_AuthTalk {
+  GHCLI_AuthAnswer answer; ///< What went with it last.
+  uint64_t space; ///< What a challenge was found to be for, and is to be answered for.
+  int answered;   ///< One was,
+  int renewed;    ///< and another, whose nonce had aged.
+} GHCLI_AuthTalk;
+
+/** Get what goes with it next into `answer`. */
+GHCLI_Result ghcli_auth_say(GHCLI_AuthTalk * talk, GHCLI_Credentials * store,
+    const GHCLI_AuthAsk * ask, const GHCLI_Allocator * allocator);
+
+/** It was refused with these challenges: find what to say, which `space` is 0 without. */
+GHCLI_Result ghcli_auth_hear(GHCLI_AuthTalk * talk, GHCLI_Credentials * store,
+    const GHCLI_AuthAsk * ask, const GHCLI_Challenges * challenges);
 
 #ifdef __cplusplus
 }
