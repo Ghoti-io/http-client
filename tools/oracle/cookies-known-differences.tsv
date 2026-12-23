@@ -1,0 +1,5 @@
+# Cases of the web platform tests that the jar answers otherwise (tools/oracle/cookies.mjs), and
+# why. It follows draft-ietf-httpbis-rfc6265bis-22; the cases follow the draft after it too.
+#
+# <file> <case> <why>, separated by tabs.
+attributes/attributes-ctl.sub.html	Cookie with %x9 after Secure attribute is handled correctly.	the tab around a name is dropped (section 5.6), so it is Secure, and the page is not on TLS; no browser passes it

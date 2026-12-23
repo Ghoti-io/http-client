@@ -1,0 +1,24 @@
+// a comment
+com
+uk
+co.uk
+
+  jp  what follows a space
+*.kawasaki.jp
+!city.kawasaki.jp
+
+====
+com
+example.com
+a.b.example.com
+co.uk
+example.co.uk
+x.example.co.uk
+kawasaki.jp
+a.kawasaki.jp
+b.a.kawasaki.jp
+city.kawasaki.jp
+www.city.kawasaki.jp
+localhost
+other.unlisted
+a.other.unlisted

@@ -394,7 +394,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-harden check-specs
-.PHONY: libver-gen interop-ask interop-build check-interop check-autobahn check-autobahn-full
+.PHONY: libver-gen cookie-jar check-cookies interop-ask interop-build check-interop check-autobahn check-autobahn-full
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
 .PHONY: fuzz fuzz-clean fuzz-url fuzz-run-url
@@ -518,6 +518,20 @@ check-autobahn: $(INTEROP_ASK) ## Run the client's WebSockets against the Autoba
 check-autobahn-full: $(INTEROP_ASK) ## The same with every one of its 517 cases
 	python3 -B tools/oracle/autobahn.py --ask $(abspath $(INTEROP_ASK)) \
 		$(foreach d,$(abspath $(CURDIR) $(PREFIX)),--mount $(d))
+
+# The cookie jar against the cases of the web platform tests and of the Public Suffix List
+# (tools/oracle/cookies.sh), which tools/specs/fetch.sh fetches. It needs Node.js and no network.
+COOKIE_JAR := $(APP_DIR)/oracle/jar$(EXE_EXTENSION)
+
+$(COOKIE_JAR): tools/oracle/jar.c $(APP_DIR)/$(STATIC_TARGET) $(FLAGS_STAMP) | $(APP_DIR)/$(TARGET) $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
+
+cookie-jar: $(COOKIE_JAR) ## Build the program the cookie cases run
+
+check-cookies: $(COOKIE_JAR) ## Run the cookie jar against the web platform's cases
+	LD_LIBRARY_PATH="$(TEST_LD_PATH)" \
+		tools/oracle/cookies.sh $(COOKIE_JAR) "$${GHCLI_SPECS_FROM:-.specs}/cookies"
 
 check-specs: ## Check the cited texts (.specs, or a copy) against tools/specs/SHA256SUMS
 	@from="$${GHCLI_SPECS_FROM:-.specs}"; \

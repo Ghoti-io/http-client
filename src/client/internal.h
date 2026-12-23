@@ -85,6 +85,8 @@ struct GHCLI_Client {
   GHCLI_RetryPolicy retry;
   GHCLI_RedirectPolicy redirect;
   GHCLI_Credentials * credentials;
+  GHCLI_Cookies * cookies;       ///< NULL for none.
+  GHCLI_Hsts * hsts;             ///< NULL for none.
   GHCLI_Url ** cleartext;        ///< Origins that secrets go to without TLS.
   size_t cleartext_count;
   gcomp_registry_t * codings;    ///< Only read once there is a client.

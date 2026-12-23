@@ -1,0 +1,7 @@
+u0
+sa=1
+sb=2; Path=/; Secure; HttpOnly
+sc=3; Domain=example.com; Max-Age=100
+ja=script
+jb=script
+sa=; Max-Age=0

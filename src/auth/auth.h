@@ -93,6 +93,9 @@ size_t ghcli_challenges_tell(
 /** Whether two words are the same but for case. */
 int ghcli_auth_is(const char * a, const char * b);
 
+/** Whether a character can be in a token (RFC 9110 section 5.6.2). */
+int ghcli_auth_is_token(char c);
+
 // ---- Digest ------------------------------------------------------------------------------
 
 typedef enum GHCLI_DigestHash {

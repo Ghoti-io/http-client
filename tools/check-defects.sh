@@ -2527,10 +2527,10 @@ plant auth-sensitive-in-the-open src/client/request.c testClient_auth \
     '    if (f->sensitive || is_named(f, "authorization")' \
     '    if (is_named(f, "authorization")'
 
-plant auth-localhost-is-open src/client/request.c testClient_auth \
+plant auth-localhost-is-open src/client/link.c testClient_auth \
   'ClientAuth.ThisMachineIsNotInTheOpen @ this-machine' \
-    'u->host_kind == GHCLI_HOST_NAME && ghcli_link_is_localhost(u)' \
-    'u->host_kind == GHCLI_HOST_IPV6 && ghcli_link_is_localhost(u)'
+    'ghcli_link_is_localhost(u);' \
+    '0;'
 
 plant auth-memory-told-as-policy src/client/request.c testClient_auth \
   'ClientAuth.EveryAllocationMayFail @ auth-memory-told' \
@@ -2635,8 +2635,8 @@ plant proxy-trace src/client/request.c testClient_proxy \
 
 plant proxy-localhost-open src/client/request.c testClient_proxy \
   'ClientForward.PastAProxyThisMachineIsAnother @ proxy-localhost-open' \
-    '(r->route.way == NULL && is_here(u))' \
-    'is_here(u)'
+    '(r->route.way == NULL && ghcli_link_is_here(u))' \
+    'ghcli_link_is_here(u)'
 
 plant proxy-secret-inside src/client/request.c testClient_proxy \
   'ClientTunnel.TlsIsWithTheServerAndTheProxySeesItsPlace @ proxy-secret-inside' \
@@ -3247,6 +3247,502 @@ plant ws-half-sent-goes-on src/client/websocket.c testWebsocket \
     '  *out_taken = len - left;
   end_if_broken(ws, r);' \
     '  *out_taken = len - left;'
+
+plant psl-shortest src/state/suffixes.c testSuffixes \
+  'Suffixes.FindsWhatIsRegistered @ psl-longest' \
+    '(n->flags & RULE) != 0 && from < q->suffix' \
+    '(n->flags & RULE) != 0 && from > q->suffix'
+
+plant psl-star-is-a-letter src/state/suffixes.c testSuffixes \
+  'Suffixes.AStarIsAnyOneLabelAndAnExceptionGoesBeforeIt @ psl-star' \
+    'child(q->list, node, "*", 1)' \
+    'child(q->list, node, "+", 1)'
+
+plant psl-exception-ignored src/state/suffixes.c testSuffixes \
+  'Suffixes.AStarIsAnyOneLabelAndAnExceptionGoesBeforeIt @ psl-exception' \
+    'return q.exception != GHCLI_SUFFIXES_NONE ? q.exception : q.suffix;' \
+    'return q.suffix;'
+
+plant psl-no-default src/state/suffixes.c testSuffixes \
+  'Suffixes.ANameWithoutARuleHasOneOfOneLabel @ psl-default' \
+    '{s, host, last, GHCLI_SUFFIXES_NONE}' \
+    '{s, host, GHCLI_SUFFIXES_NONE, GHCLI_SUFFIXES_NONE}'
+
+plant psl-lone-exception src/state/suffixes.c testSuffixes \
+  'Suffixes.ALineThatIsNoRuleIsNamed @ psl-bad-line' \
+    'exception && labels < 2' \
+    'exception && labels < 1'
+
+plant psl-nothing-is-a-list src/state/suffixes.c testSuffixes \
+  'Suffixes.ALineThatIsNoRuleIsNamed @ psl-empty' \
+    'r == GHCLI_OK && s->node_count == 0' \
+    'r == GHCLI_OK && s->node_count == 1'
+
+plant same-site-any-scheme src/state/suffixes.c testSuffixes \
+  'Suffixes.ASiteIsASchemeAndWhatIsRegistered @ same-site' \
+    '|| a->scheme != b->scheme' \
+    '|| 0'
+
+plant cookie-pair-untrimmed src/state/cookies.c testCookies \
+  'Cookies.ReadsNamesAndValues @ cookie-pair' \
+    'r->value = trim(pair);' \
+    'r->value = pair;'
+
+plant cookie-controls-allowed src/state/cookies.c testCookies \
+  'Cookies.AControlAnywhereRefusesAllOfIt @ cookie-controls' \
+    '(c < 0x20 && c != '\''\t'\'') || c == 0x7F' \
+    'c < 0x09'
+
+plant cookie-too-large src/state/cookies.c testCookies \
+  'Cookies.NameAndValueHaveALimitTogether @ cookie-size' \
+    'name.len + value.len > GHCLI_COOKIE_SIZE_MAX ||' \
+    'name.len + value.len > GHCLI_COOKIE_SIZE_MAX + 1 ||'
+
+plant cookie-long-attribute-read src/state/cookies.c testCookies \
+  'Cookies.AnAttributeThatIsTooLongIsNotThere @ cookie-attribute-size' \
+    'pair.len <= ATTRIBUTE_MAX' \
+    'pair.len <= 2 * ATTRIBUTE_MAX'
+
+plant cookie-first-path-counts src/state/cookies.c testCookies \
+  'Cookies.TheLastAttributeOfANameCounts @ cookie-last' \
+    'r->path = value.len > 0 &&' \
+    'r->path = r->path.len > 0 ? r->path : value.len > 0 &&'
+
+plant cookie-day-unchecked src/state/cookies.c testCookies \
+  'Cookies.ReadsDatesLikeEveryoneElse @ cookie-date' \
+    'day > days[month - 1] + leap' \
+    'day > days[month - 1] + leap + 31'
+
+plant cookie-century-moved src/state/cookies.c testCookies \
+  'Cookies.ReadsDatesLikeEveryoneElse @ cookie-century' \
+    'year >= 70 ?' \
+    'year >= 69 ?'
+
+plant cookie-expires-first src/state/cookies.c testCookies \
+  'Cookies.MaxAgeGoesBeforeExpires @ cookie-age-first' \
+    '!r->has_age && read_date' \
+    'read_date'
+
+plant cookie-never-over src/state/cookies.c testCookies \
+  'Cookies.MaxAgeGoesBeforeExpires @ cookie-expires' \
+    'if (now_s < jar->soonest) {' \
+    'if (now_s < jar->soonest || jar->count > 0) {'
+
+plant cookie-over-changes-nothing src/state/cookies.c testCookies \
+  'Cookies.OneThatIsOverTakesTheOldOneAway @ cookie-removed' \
+    '    if (old != NULL) {
+      drop(jar, old);' \
+    '    if (old != NULL && k != NULL) {
+      drop(jar, old);'
+
+plant cookie-over-400-days src/state/cookies.c testCookies \
+  'Cookies.NoneIsKeptForLongerThan400Days @ cookie-400' \
+    'r->expires = at > last ? last : at;' \
+    'r->expires = at > last ? at : at;'
+
+plant cookie-host-only-below src/state/cookies.c testCookies \
+  'Cookies.GoesToItsHostOrToTheNamesBelowItsDomain @ cookie-host-only' \
+    '(!below || !k->host_only)' \
+    '(!below || k->name_len > 0)'
+
+plant cookie-part-of-a-label src/state/cookies.c testCookies \
+  'Cookies.OnlyAHostsOwnNamesCanBeItsDomain @ cookie-foreign-domain' \
+    'name.at[name.len - domain.len - 1] == '\''.'\''' \
+    'name.at[name.len - domain.len - 1] != 0'
+
+plant cookie-address-has-names src/state/cookies.c testCookies \
+  'Cookies.OnlyAHostsOwnNamesCanBeItsDomain @ cookie-address' \
+    '(domain.len < host.len && u->host_kind != GHCLI_HOST_NAME)' \
+    '0'
+
+plant cookie-public-suffix src/state/cookies.c testCookies \
+  'Cookies.NoPublicSuffixIsADomain @ cookie-public' \
+    '        return GHCLI_ERR_REFUSED; // Step 9.' \
+    '        ;'
+
+plant cookie-public-host-below src/state/cookies.c testCookies \
+  'Cookies.NoPublicSuffixIsADomain @ cookie-public-host' \
+    '      domain.len = 0;
+' \
+    '      ;
+'
+
+plant cookie-no-list-any-domain src/state/cookies.c testCookies \
+  'Cookies.WithoutAListItGoesToTheHostAlone @ cookie-no-list' \
+    'const int only_here = host_only || jar->config.suffixes == NULL;' \
+    'const int only_here = host_only;'
+
+plant cookie-no-list-host-prefix src/state/cookies.c testCookies \
+  'Cookies.WithoutAListItGoesToTheHostAlone @ cookie-no-list-prefix' \
+    'const int host_only = domain.len == 0;' \
+    'const int host_only = domain.len == 0 || jar->config.suffixes == NULL;'
+
+plant cookie-default-path-whole src/state/cookies.c testCookies \
+  'Cookies.GoesToItsPathAndBelow @ cookie-default-path' \
+    'n > 1 ? n - 1 : 1' \
+    'n'
+
+plant cookie-path-part-matches src/state/cookies.c testCookies \
+  'Cookies.GoesToItsPathAndBelow @ cookie-path-part' \
+    'request.at[cookie.len] == '\''/'\''' \
+    'request.at[cookie.len] != 0'
+
+plant cookie-secure-from-cleartext src/state/cookies.c testCookies \
+  'Cookies.SecureOnesNeedTls @ cookie-secure-set' \
+    '(c.secure && !secure_way) ||' \
+    '(c.secure && 0) ||'
+
+plant cookie-secure-to-cleartext src/state/cookies.c testCookies \
+  'Cookies.SecureOnesNeedTls @ cookie-secure-sent' \
+    '(q->secure || !k->secure)' \
+    '(q->secure || k->size > 0)'
+
+plant cookie-local-unasked src/state/cookies.c testCookies \
+  'Cookies.ThisMachineIsSecureOnlyIfThatIsSaid @ cookie-local' \
+    '(jar->config.local_is_secure && ghcli_link_is_here(u))' \
+    '(jar != NULL && ghcli_link_is_here(u))'
+
+plant cookie-hides-a-secure-one src/state/cookies.c testCookies \
+  'Cookies.WhatComesInTheClearHidesNothingThatIsSecure @ cookie-hides-secure' \
+    '(is_below_or_same(its, domain) || is_below_or_same(domain, its))' \
+    'same(its, domain)'
+
+plant cookie-prefix-by-case src/state/cookies.c testCookies \
+  'Cookies.APrefixPromisesWhatItSays @ cookie-prefix' \
+    'return s.len >= n && ghcli_state_is_word(s.at, n, prefix);' \
+    'return s.len >= n && strncmp(s.at, prefix, n) == 0;'
+
+plant cookie-http-prefix-open src/state/cookies.c testCookies \
+  'Cookies.APrefixPromisesWhatItSays @ cookie-prefix' \
+    '(has_prefix(name, from_http) && (!secure || !http_only)) ||' \
+    '(has_prefix(name, from_http) && !secure) ||'
+
+plant cookie-host-http-prefix-open src/state/cookies.c testCookies \
+  'Cookies.APrefixPromisesWhatItSays @ cookie-prefix' \
+    '(has_prefix(name, for_host_from_http) && !http_only) ||' \
+    '(has_prefix(name, for_host_from_http) && !http_only && !secure) ||'
+
+plant cookie-host-path-unsaid src/state/cookies.c testCookies \
+  'Cookies.AHostsOwnSaysItsPath @ cookie-host-path' \
+    '(has_prefix(c.name, for_host) && c.path.len == 0) ||' \
+    ''
+
+plant cookie-domain-dot-is-none src/state/cookies.c testCookies \
+  'Cookies.ADotAloneIsNoDomain @ cookie-domain-dot' \
+    ' || c.is_nowhere' \
+    ''
+
+plant cookie-script-reads-http-only src/state/cookies.c testCookies \
+  'Cookies.AScriptHasNothingToDoWithHttpOnly @ cookie-http-only-read' \
+    '(!q->script || !k->http_only)' \
+    '(!q->script || k->size > 0)'
+
+plant cookie-script-replaces-http-only src/state/cookies.c testCookies \
+  'Cookies.AScriptHasNothingToDoWithHttpOnly @ cookie-http-only-replaced' \
+    '(old != NULL && use->script && old->http_only)' \
+    '0'
+
+plant cookie-script-sets-http-only src/state/cookies.c testCookies \
+  'Cookies.AScriptHasNothingToDoWithHttpOnly @ cookie-http-only-set' \
+    '(use->script && c.http_only) ||' \
+    '0 ||'
+
+plant cookie-lax-anywhere src/state/cookies.c testCookies \
+  'Cookies.SameSiteSaysWhichRequestsOfOthersItGoesWith @ same-site-lax' \
+    '.lax = use->navigation && !use->script' \
+    '.lax = !use->script'
+
+plant cookie-strict-on-navigation src/state/cookies.c testCookies \
+  'Cookies.SameSiteSaysWhichRequestsOfOthersItGoesWith @ same-site-strict' \
+    '(q->lax && k->same_site != GHCLI_SAME_SITE_STRICT)' \
+    'q->lax'
+
+plant cookie-lax-any-method src/state/cookies.c testCookies \
+  'Cookies.SameSiteSaysWhichRequestsOfOthersItGoesWith @ same-site-method' \
+    '!use->script && is_safe(use->method)' \
+    '!use->script'
+
+plant cookie-set-across-sites src/state/cookies.c testCookies \
+  'Cookies.OnesOfAnotherSitesRequestsAreKeptOnlyAsNoneOrOfAPage @ same-site-set' \
+    '(use->script || !use->navigation))' \
+    '0)'
+
+plant cookie-none-in-the-clear src/state/cookies.c testCookies \
+  'Cookies.OnesOfAnotherSitesRequestsAreKeptOnlyAsNoneOrOfAPage @ same-site-none' \
+    '(same_site == GHCLI_SAME_SITE_NONE && !secure) ||' \
+    '(same_site == GHCLI_SAME_SITE_NONE && !secure && name.len == 0) ||'
+
+plant cookie-made-anew src/state/cookies.c testCookies \
+  'Cookies.LongerPathsGoFirstThenOlderOnes @ cookie-order' \
+    'old != NULL ? old->made : ++jar->turn' \
+    '++jar->turn'
+
+plant cookie-domain-is-no-difference src/state/cookies.c testCookies \
+  'Cookies.LongerPathsGoFirstThenOlderOnes @ cookie-identity' \
+    '(k->host_only != host_only || !same((Span){name_of(k)' \
+    '((k->host_only != host_only && k->size == 0) || !same((Span){name_of(k)'
+
+plant cookie-secure-evicted-first src/state/cookies.c testCookies \
+  'Cookies.ADomainWithTooManyLosesTheLongestUnusedAndNotSecureFirst @ cookie-evicted-domain' \
+    '? !k->secure :' \
+    '? k->secure :'
+
+plant cookie-newest-evicted src/state/cookies.c testCookies \
+  'Cookies.WhenThereAreTooManyInAllTheLongestUnusedGoes @ cookie-evicted-all' \
+    'drop(jar, jar->oldest);
+  }
+}
+
+static Kept * find' \
+    'drop(jar, jar->oldest->after);
+  }
+}
+
+static Kept * find'
+
+plant cookie-session-stays src/state/cookies.c testCookies \
+  'Cookies.ASessionEndsWhenTheProgramSaysSo @ cookie-session' \
+    'cookie->session ? GHCLI_COOKIE_DROP' \
+    'cookie->session > 1 ? GHCLI_COOKIE_DROP'
+
+plant cookie-write-one-over src/state/cookies.c testCookies \
+  'Cookies.WritesWhatFits @ cookie-write-room' \
+    'if (len >= size) {' \
+    'if (len > size) {'
+
+plant cookie-list-not-asked-for src/state/cookies.c testCookies \
+  'Cookies.SettingsThatCannotWorkAreRefused @ cookie-list-needed' \
+    '(config->suffixes == NULL) == (config->without_suffixes == 0) ||' \
+    '(config->suffixes != NULL && config->without_suffixes) ||'
+
+plant cookie-tab-not-escaped src/state/text.c testCookies \
+  'Cookies.WhatIsSavedIsLoadedAsItWas @ cookie-round-trip' \
+    'data[i] == '\''%'\'' ? "%25" : "%09"' \
+    'data[i] == '\''%'\'' ? "%25" : "%25"'
+
+plant cookie-loaded-anew src/state/cookies.c testCookies \
+  'Cookies.WhatIsSavedIsLoadedAsItWas @ cookie-loaded-order' \
+    '  k->made = made;
+' \
+    '  k->made = 0;
+'
+
+plant cookie-session-saved-unasked src/state/cookies.c testCookies \
+  'Cookies.WhatIsSavedIsLoadedAsItWas @ cookie-session-saved' \
+    'k->expires == ALWAYS && !with_session' \
+    'k->expires == ALWAYS && with_session > 1'
+
+plant cookie-load-number-grows src/state/cookies.c testCookies \
+  'Cookies.SavedAndLoadedForeverAJarCanStillBeRead @ cookie-load-number' \
+    '    list[i]->made = ++jar->turn;' \
+    '    jar->turn += list[i]->made;
+    list[i]->made = jar->turn;'
+
+plant cookie-load-replaces src/state/cookies.c testCookies \
+  'Cookies.LoadingAddsAndReplacesNothing @ cookie-load-keeps' \
+    '            k->host_only) == NULL) {
+      add(' \
+    '            k->host_only) != k) {
+      add('
+
+plant cookie-load-any-domain src/state/cookies.c testCookies \
+  'Cookies.WhatTheListRefusesNowIsNotLoaded @ cookie-load-public' \
+    '(jar->config.suffixes == NULL ||
+              ghcli_suffixes_is_public(' \
+    '(jar->config.suffixes == NULL ||
+              !ghcli_suffixes_is_public('
+
+plant cookie-load-line-off src/state/cookies.c testCookies \
+  'Cookies.TextThatIsNotWhatWasWrittenChangesNothing @ cookie-load-line' \
+    '*out_line = r.line;' \
+    '*out_line = r.line + 1;'
+
+plant cookie-load-in-part src/state/cookies.c testCookies \
+  'Cookies.TextThatIsNotWhatWasWrittenChangesNothing @ cookie-load-whole' \
+    '    if (result == GHCLI_OK &&
+        find(d' \
+    '    if (
+        find(d'
+
+plant cookie-load-any-version src/state/text.c testCookies \
+  'Cookies.TextThatIsNotWhatWasWrittenChangesNothing @ cookie-load-version' \
+    'GHCLI_OK : GHCLI_ERR_UNSUPPORTED;' \
+    'GHCLI_OK : GHCLI_ERR_INVALID;'
+
+plant cookie-save-failure-untold src/state/text.c testCookies \
+  'Cookies.TextThatIsNotWhatWasWrittenChangesNothing @ cookie-save-failed' \
+    ': GHCLI_ERR_IO;' \
+    ': GHCLI_OK;'
+
+plant cookie-load-over-the-limits src/state/cookies.c testCookies \
+  'Cookies.LoadingKeepsToTheLimits @ cookie-load-limits' \
+    '      add(jar, d, k);
+      drop_excess(jar, d);' \
+    '      add(jar, d, k);'
+
+plant cookie-load-as-long src/state/cookies.c testCookies \
+  'Cookies.LoadingKeepsToTheLimits @ cookie-load-age' \
+    '(int64_t)expires > last ? last' \
+    '(int64_t)expires > last ? (int64_t)expires'
+
+plant cookie-load-memory-in-part src/state/cookies.c testCookies \
+  'Cookies.FailsWholeWithoutMemory @ cookie-load-oom' \
+    '    if (result == GHCLI_OK &&
+        find(d' \
+    '    if (result != GHCLI_ERR_INVALID &&
+        find(d'
+
+plant hsts-unknown-twice src/state/hsts.c testHsts \
+  'Hsts.ReadsTheFieldAsItIsWritten @ hsts-grammar' \
+    '      if (same_name(&all[i], &d)) {' \
+    '      if (0 && same_name(&all[i], &d)) {'
+
+plant hsts-below-ignored src/state/hsts.c testHsts \
+  'Hsts.ReadsTheFieldAsItIsWritten @ hsts-below' \
+    '      *out_below = 1;' \
+    '      *out_below = 0;'
+
+plant hsts-over-cleartext src/state/hsts.c testHsts \
+  'Hsts.IsTakenOverTlsOnlyAndOfNames @ hsts-cleartext' \
+    'u->scheme != GHCLI_SCHEME_HTTPS || u->host_kind' \
+    'u->host_kind'
+
+plant hsts-of-an-address src/state/hsts.c testHsts \
+  'Hsts.IsTakenOverTlsOnlyAndOfNames @ hsts-address' \
+    'GHCLI_SCHEME_HTTPS || u->host_kind != GHCLI_HOST_NAME ||' \
+    'GHCLI_SCHEME_HTTPS ||'
+
+plant hsts-root-is-another src/state/hsts.c testHsts \
+  'Hsts.CoversAHostAndWhatIsBelowOneThatSaysSo @ hsts-root' \
+    'host[len - 1] == '\''.'\'' ? len - 1 : len' \
+    'host[len - 1] == '\''.'\'' ? len : len'
+
+plant hsts-nearest-only src/state/hsts.c testHsts \
+  'Hsts.CoversAHostAndWhatIsBelowOneThatSaysSo @ hsts-nearest' \
+    '      covers = at == 0 || h->subdomains;
+' \
+    '      covers = at == 0 || h->subdomains;
+      break;
+'
+
+plant hsts-below-stays src/state/hsts.c testHsts \
+  'Hsts.LastsAsLongAsWasSaidLast @ hsts-replaced' \
+    'h->subdomains = subdomains;' \
+    'h->subdomains |= subdomains;'
+
+plant hsts-never-ends src/state/hsts.c testHsts \
+  'Hsts.LastsAsLongAsWasSaidLast @ hsts-expired' \
+    'if (h != NULL && h->expires <= now_s) {' \
+    'if (h != NULL && h->expires < now_s) {'
+
+plant hsts-zero-says-nothing src/state/hsts.c testHsts \
+  'Hsts.LastsAsLongAsWasSaidLast @ hsts-zero' \
+    '      drop(s, h); // Section 6.1.1: `max-age=0`.' \
+    '      ;'
+
+plant hsts-newest-goes src/state/hsts.c testHsts \
+  'Hsts.WhenItIsFullTheOldestWordGoes @ hsts-oldest' \
+    'drop(s, s->oldest); // It' \
+    'drop(s, s->newest); // It'
+
+plant hsts-port-443 src/state/hsts.c testHsts \
+  'Hsts.AUrlIsUpgradedWithItsPort @ hsts-port' \
+    '(void)ghcli_url_write(url, GHCLI_URL_WHOLE, text + 1, len + 1, NULL);' \
+    '(void)ghcli_url_write(url, GHCLI_URL_WHOLE, text + 1, len + 1, NULL);
+  if (url->port == 8080) { text[len - 1] = 0x31; }'
+
+plant hsts-load-replaces src/state/hsts.c testHsts \
+  'Hsts.WhatIsSavedIsLoadedAsItWas @ hsts-load-keeps' \
+    'h != NULL && keep && h->expires > now_s' \
+    'h != NULL && keep > 1 && h->expires > now_s'
+
+plant hsts-load-in-part src/state/hsts.c testHsts \
+  'Hsts.TextThatIsNotWhatWasWrittenChangesNothing @ hsts-load-whole' \
+    'r = read_all(NULL, text, len, &line, now_s, 0);' \
+    'r = GHCLI_OK;'
+
+plant request-cookies-not-sent src/client/request.c testClient_state \
+  'ClientCookies.GoBackToWhereTheyCameFrom @ request-cookies' \
+    'if (cookies != NULL) {
+    fields[' \
+    'if (0) {
+    fields['
+
+plant request-cookie-of-the-last-place src/client/request.c testClient_state \
+  'ClientCookies.ComeWithRedirectsAndFailuresAndGoWithWhatFollows @ request-cookie-redirect' \
+    'if (!remember(r, head->fields) ||' \
+    'if ((head->status < 300 && !remember(r, head->fields)) ||'
+
+plant request-cookie-not-of-failures src/client/request.c testClient_state \
+  'ClientCookies.ComeWithRedirectsAndFailuresAndGoWithWhatFollows @ request-cookie-retry' \
+    'if (!remember(r, head->fields) ||' \
+    'if ((head->status < 400 && !remember(r, head->fields)) ||'
+
+plant request-cookie-with-its-own src/client/request.c testClient_state \
+  'ClientCookies.ARequestsOwnFieldIsTheOnlyOneUntilItIsLeftBehind @ request-cookie-own' \
+    'ghcli_state_is_word(f->name, f->name_len, "cookie")' \
+    'ghcli_state_is_word(f->name, f->name_len, "kookie")'
+
+plant request-cookie-any-site src/client/request.c testClient_state \
+  'ClientCookies.WhoCausedARequestMatters @ request-cookie-site' \
+    '(GHCLI_CookieUse){.site = r->site,' \
+    '(GHCLI_CookieUse){.site = NULL,'
+
+plant request-cookie-any-method src/client/request.c testClient_state \
+  'ClientCookies.WhoCausedARequestMatters @ request-cookie-method' \
+    '.method = r->tunnel != NULL ? "GET" : r->ask.method' \
+    '.method = "GET"'
+
+plant request-cookie-no-navigation src/client/request.c testClient_state \
+  'ClientCookies.WhoCausedARequestMatters @ request-cookie-navigation' \
+    '.navigation = r->navigation,' \
+    '.navigation = 0,'
+
+plant request-cookie-memory-untold src/client/request.c testClient_state \
+  'ClientCookies.WithoutMemoryForOneTheRequestFails @ request-cookie-memory' \
+    '  if (result == GHCLI_ERR_OOM) {
+    ghcli_request_fail(r, result, GHCLI_CAUSE_MEMORY, NULL);
+    return 0;
+  }
+  return 1; // What' \
+    '  return 1; // What'
+
+plant request-not-upgraded src/client/request.c testClient_state \
+  'ClientHsts.AHostThatWantsTlsGetsItFromThenOn @ request-hsts' \
+    'if (!ghcli_hsts_applies(c->hsts, r->url)) {' \
+    'if (1 || !ghcli_hsts_applies(c->hsts, r->url)) {'
+
+plant request-upgraded-after-allow src/client/request.c testClient_state \
+  'ClientHsts.AHostThatWantsTlsGetsItFromThenOn @ hsts-before-allow' \
+    '  if (!upgrade(r)) {
+    return;
+  }
+  if (c->allow != NULL && !c->allow(c->allow_user, r->url)) {
+    ghcli_request_fail(r, GHCLI_ERR_REFUSED, GHCLI_CAUSE_POLICY, NULL);
+    return;
+  }
+' \
+    '  if (c->allow != NULL && !c->allow(c->allow_user, r->url)) {
+    ghcli_request_fail(r, GHCLI_ERR_REFUSED, GHCLI_CAUSE_POLICY, NULL);
+    return;
+  }
+  if (!upgrade(r)) {
+    return;
+  }
+'
+
+plant redirect-not-upgraded src/client/redirect.c testClient_state \
+  'ClientHsts.ARedirectIsUpgradedBeforeItIsJudged @ redirect-hsts' \
+    'r == GHCLI_OK && ghcli_hsts_applies(f->hsts, to)' \
+    'r == GHCLI_OK && 0 && ghcli_hsts_applies(f->hsts, to)'
+
+plant hsts-without-tls-in-the-clear src/client/request.c testClient_state \
+  'ClientHsts.WithoutTlsSuchARequestFailsBeforeAnythingIsSent @ hsts-no-tls' \
+    '  if (c->tls == NULL) {
+    ghcli_request_fail(r, GHCLI_ERR_UNSUPPORTED, GHCLI_CAUSE_INSECURE, NULL);
+    return 0;' \
+    '  if (c->tls == NULL) {
+    return 1;'
 
 run_queued
 

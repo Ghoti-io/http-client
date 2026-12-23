@@ -47,6 +47,7 @@
 #include <ghoti.io/http/h2frame.h>
 #include <ghoti.io/net/pool.h>
 #include <ghoti.io/security/random.h>
+#include <ghoti.io/security/secret.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -56,6 +57,7 @@
 #include "../engine/engine.h"
 #include "../engine/h2.h"
 #include "../proxy/proxy.h"
+#include "../state/state.h"
 #include "internal.h"
 #include "link.h"
 #include "redirect.h"
@@ -114,6 +116,8 @@ struct GHCLI_Request {
   int decode; // what comes, if it can be
   int own_answer; // it has an `Authorization` that the application wrote
   GHCLI_Credentials * credentials; // the client's or its own; NULL once it is redirected
+  GHCLI_Url * site; // that caused it; NULL for the user
+  int navigation;
   void * extra;
   void (*extra_free)(void * extra);
 
@@ -223,6 +227,7 @@ static void unref(GHCLI_Request * r) {
   gcu_allocator_free(c->alloc, r->place);
   gcu_allocator_free(c->alloc, r->tunnel);
   ghcli_url_free(r->next.to);
+  ghcli_url_free(r->site);
   ghcli_url_free(r->url);
   (void)GCU_MUTEX_DESTROY(r->lock);
   gcu_allocator_free(c->alloc, r);
@@ -474,18 +479,11 @@ static GHCLI_AuthAsk ask_of(const GHCLI_Request * r) {
       .body_len = r->body_len};
 }
 
-static int is_here(const GHCLI_Url * u) {
-  static const uint8_t loopback[16] = {[15] = 1};
-  return (u->host_kind == GHCLI_HOST_IPV4 && u->address[0] == 127) ||
-      (u->host_kind == GHCLI_HOST_IPV6 && memcmp(u->address, loopback, 16) == 0) ||
-      (u->host_kind == GHCLI_HOST_NAME && ghcli_link_is_localhost(u));
-}
-
 // Whether what is sent to where it goes now can be read on the way (RFC 10095 section 3).
 // Past a proxy, this machine is the proxy's.
 static int is_open(const GHCLI_Request * r) {
   const GHCLI_Url * u = r->url;
-  if (u->scheme == GHCLI_SCHEME_HTTPS || (r->route.way == NULL && is_here(u))) {
+  if (u->scheme == GHCLI_SCHEME_HTTPS || (r->route.way == NULL && ghcli_link_is_here(u))) {
     return 0;
   }
   for (size_t i = 0; i < r->client->cleartext_count; i++) {
@@ -941,6 +939,7 @@ static int redirect(GHCLI_Request * r, const GHCLI_EngineHead * head) {
       .repeatable = !r->sent || r->handler.on_rewind != NULL,
       .secure = c->tls != NULL,
       .followed = r->redirects,
+      .hsts = c->hsts,
       .policy = &r->redirect};
   GHCLI_RedirectHow how;
   if (ghcli_redirect_decide(&facts, c->alloc, &how) != GHCLI_OK) {
@@ -1147,6 +1146,42 @@ static void tell_final(GHCLI_Request * r, const GHCLI_EngineHead * head) {
   }
 }
 
+static GHCLI_CookieUse cookie_use(const GHCLI_Request * r) {
+  return (GHCLI_CookieUse){.site = r->site,
+      .navigation = r->navigation,
+      .method = r->tunnel != NULL ? "GET" : r->ask.method}; // whatever asks for the tunnel
+}
+
+// Remember what the response of a server says for later requests, whatever becomes of this
+// one: sections 5.3 of the draft on cookies and 8.1 of RFC 6797. 0 when that failed, which
+// was said.
+static int remember(GHCLI_Request * r, const GHTTP_Headers * fields) {
+  const GHCLI_Client * c = r->client;
+  GHCLI_Result result = GHCLI_OK;
+  GHTTP_Field f;
+  if (c->cookies != NULL) {
+    const GHCLI_CookieUse use = cookie_use(r);
+    for (size_t at = ghttp_headers_find(fields, "set-cookie", 0);
+         at != GHTTP_HEADERS_NPOS && result != GHCLI_ERR_OOM &&
+         ghttp_headers_at(fields, at, &f) == GHTTP_OK;
+         at = ghttp_headers_find(fields, "set-cookie", at + 1)) {
+      result = ghcli_cookies_receive(c->cookies, r->url, f.value, f.value_len, &use);
+    }
+  }
+  if (c->hsts != NULL && result != GHCLI_ERR_OOM && r->url->scheme == GHCLI_SCHEME_HTTPS) {
+    // Only the first counts.
+    const size_t at = ghttp_headers_find(fields, "strict-transport-security", 0);
+    if (at != GHTTP_HEADERS_NPOS && ghttp_headers_at(fields, at, &f) == GHTTP_OK) {
+      result = ghcli_hsts_receive(c->hsts, r->url, f.value, f.value_len);
+    }
+  }
+  if (result == GHCLI_ERR_OOM) {
+    ghcli_request_fail(r, result, GHCLI_CAUSE_MEMORY, NULL);
+    return 0;
+  }
+  return 1; // What was refused is no matter of this request's.
+}
+
 static void tell_head(void * user, const GHCLI_EngineHead * head) {
   GHCLI_Request * r = user;
   enter(r);
@@ -1159,7 +1194,7 @@ static void tell_head(void * user, const GHCLI_EngineHead * head) {
     leave(r);
     return;
   }
-  if (head->status != 401 && !learn(r, head->fields)) {
+  if (!remember(r, head->fields) || (head->status != 401 && !learn(r, head->fields))) {
     leave(r);
     return;
   }
@@ -1410,6 +1445,26 @@ static void wake(void * user) {
 
 // ---- Its connection ---------------------------------------------------------------------
 
+// The cookies that go where the request goes now, unless it has a field of its own: made anew
+// for each attempt, since a response may have brought one. 0 when that failed, which was said.
+static int say_cookies(GHCLI_Request * r, char ** out_value, size_t * out_len) {
+  GHCLI_Client * c = r->client;
+  for (size_t i = 0; c->cookies != NULL && i < r->ask.field_count; i++) {
+    const GHCLI_EngineField * f = &r->ask.fields[i];
+    if (ghcli_state_is_word(f->name, f->name_len, "cookie")) {
+      return 1;
+    }
+  }
+  const GHCLI_CookieUse use = cookie_use(r);
+  if (c->cookies != NULL &&
+      ghcli_cookies_say(c->cookies, r->url, &use, ghcli_state_now(), c->alloc, out_value,
+          out_len) != GHCLI_OK) {
+    ghcli_request_fail(r, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);
+    return 0;
+  }
+  return 1;
+}
+
 static void start_on(GHCLI_Request * r, GHCLI_Link * l) {
   ghcli_link_enter(l);
   if (r->tunnel != NULL && !may_ask(r, l)) {
@@ -1441,10 +1496,24 @@ static void start_on(GHCLI_Request * r, GHCLI_Link * l) {
     fields[q.field_count++] = (GHCLI_EngineField){"Proxy-Authorization", 19,
         r->proxy_who.answer.value, r->proxy_who.answer.len, 1};
   }
+  char * cookies = NULL;
+  size_t cookies_len = 0;
+  if (!say_cookies(r, &cookies, &cookies_len)) {
+    ghcli_link_decline(l);
+    ghcli_link_leave(l);
+    return;
+  }
+  if (cookies != NULL) {
+    fields[q.field_count++] = (GHCLI_EngineField){"Cookie", 6, cookies, cookies_len, 1};
+  }
   r->link = l;
   r->reused = gnio_pool_place_uses(l->place) > 1;
   r->phase = GHCLI_PHASE_SENDING;
   const GHCLI_Result begun = ghcli_link_begin(l, &r->stream, &HANDLER, r, &q);
+  if (cookies != NULL) {
+    (void)gsec_wipe(cookies, cookies_len);
+    gcu_allocator_free(r->client->alloc, cookies);
+  }
   if (begun != GHCLI_OK) {
     note(r, l);
     r->link = NULL;
@@ -1576,12 +1645,38 @@ static void leave(GHCLI_Request * r) {
   unref(r);
 }
 
+// Go to `https:` if the host wants that. 0 when it cannot, which was said.
+static int upgrade(GHCLI_Request * r) {
+  GHCLI_Client * c = r->client;
+  if (!ghcli_hsts_applies(c->hsts, r->url)) {
+    return 1;
+  }
+  if (c->tls == NULL) {
+    ghcli_request_fail(r, GHCLI_ERR_UNSUPPORTED, GHCLI_CAUSE_INSECURE, NULL);
+    return 0;
+  }
+  GHCLI_Url * to = NULL;
+  GHCLI_Result result = ghcli_hsts_upgrade(r->url, c->alloc, &to);
+  if (result == GHCLI_OK && (result = set_place(r, to)) != GHCLI_OK) {
+    ghcli_url_free(to);
+  }
+  if (result != GHCLI_OK) {
+    ghcli_request_fail(r, result,
+        result == GHCLI_ERR_OOM ? GHCLI_CAUSE_MEMORY : GHCLI_CAUSE_LIMIT, NULL);
+    return 0;
+  }
+  return 1;
+}
+
 static void begin(GHCLI_Request * r) {
   GHCLI_Client * c = r->client;
   r->begun = 1;
   const uint64_t total = r->request_ms;
   const uint64_t now = ghcli_now_ms();
   r->total_at = total >= GHCLI_NO_DEADLINE - now ? GHCLI_NO_DEADLINE : now + total;
+  if (!upgrade(r)) {
+    return;
+  }
   if (c->allow != NULL && !c->allow(c->allow_user, r->url)) {
     ghcli_request_fail(r, GHCLI_ERR_REFUSED, GHCLI_CAUSE_POLICY, NULL);
     return;
@@ -1838,8 +1933,8 @@ static void fill(GHCLI_Request * r, const GHCLI_RequestOptions * o, Block * b) {
   r->decode = decode;
   count += (own ? 1 : 0) + (decode ? 1 : 0);
   GHCLI_EngineField * fields = (GHCLI_EngineField *)(void *)b->base;
-  // And two that say who asks, and what asks for a tunnel: see start_on().
-  b->at += (count + 2 + (r->tunnel ? GHCLI_TUNNEL_FIELDS_MAX : 0)) * sizeof *fields;
+  // And three that say who asks, and what asks for a tunnel: see start_on().
+  b->at += (count + 3 + (r->tunnel ? GHCLI_TUNNEL_FIELDS_MAX : 0)) * sizeof *fields;
   for (size_t i = 0; i < o->field_count; i++) {
     const GHCLI_Field * f = &o->fields[i];
     const char * name = put(b, f->name, f->name_len);
@@ -1903,9 +1998,13 @@ static GHCLI_Result prepare(GHCLI_Request * r, const GHCLI_RequestOptions * o) {
   if (result == GHCLI_OK && (result = set_place(r, url)) != GHCLI_OK) {
     ghcli_url_free(url);
   }
+  if (result == GHCLI_OK && o->site != NULL) {
+    result = ghcli_redirect_with_fragment(o->site, o->site, c->alloc, &r->site);
+  }
   if (result != GHCLI_OK) {
     return result;
   }
+  r->navigation = o->navigation != 0;
   Block b = {NULL, 0, 0};
   fill(r, o, &b);
   if (b.over) {

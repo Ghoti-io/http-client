@@ -37,6 +37,7 @@
 #include "../auth/auth.h"
 #include "../decode/decode.h"
 #include "../proxy/proxy.h"
+#include "../state/state.h"
 #include "internal.h"
 #include "link.h"
 
@@ -83,6 +84,10 @@ static int take_apart(GHCLI_Client * c) {
   ghcli_origins_clear(c);
   ghcli_credentials_release(c->credentials);
   c->credentials = NULL;
+  ghcli_cookies_release(c->cookies);
+  c->cookies = NULL;
+  ghcli_hsts_release(c->hsts);
+  c->hsts = NULL;
   while (c->cleartext_count > 0) {
     ghcli_url_free(c->cleartext[--c->cleartext_count]);
   }
@@ -209,6 +214,10 @@ GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
     *why = "protocol is none of its values";
     return GHCLI_ERR_INVALID;
   }
+  if (config->hsts != NULL && config->without_hsts) {
+    *why = "hsts and without_hsts are both there";
+    return GHCLI_ERR_INVALID;
+  }
   if (!ghttp_field_is_sendable("User-Agent", 10, agent, agent_len)) {
     *why = "user_agent is no field value";
     return GHCLI_ERR_INVALID;
@@ -236,6 +245,8 @@ GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
     c->rule = *config->address_rule;
   }
   c->credentials = ghcli_credentials_ref(config->credentials);
+  c->cookies = ghcli_cookies_ref(config->cookies);
+  c->hsts = ghcli_hsts_ref(config->hsts);
   c->proxy = ghcli_proxy_chain_ref(config->proxy);
   c->choose_proxy = config->choose_proxy;
   c->choose_proxy_user = config->choose_proxy_user;
@@ -257,6 +268,9 @@ GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
     }
     if (result == GHCLI_OK) {
       result = make_cleartext(c, config, why);
+    }
+    if (result == GHCLI_OK && c->hsts == NULL && !config->without_hsts) {
+      result = ghcli_hsts_create(c->alloc, 0, &c->hsts);
     }
     if (result == GHCLI_OK) {
       result = make_tls(c, config, why);

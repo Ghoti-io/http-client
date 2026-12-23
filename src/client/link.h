@@ -189,6 +189,8 @@ void ghcli_link_url_place(
 
 /** Whether a name is this machine, and dialed as that without being looked up. */
 int ghcli_link_is_localhost(const GHCLI_Url * url);
+/** Whether a URL is of this machine: that, or a loopback address. */
+int ghcli_link_is_here(const GHCLI_Url * url);
 
 /** Whether a rule lets a URL's own address be gone to. It does any name but `localhost`:
  *  where that leads is for whoever looks it up. */

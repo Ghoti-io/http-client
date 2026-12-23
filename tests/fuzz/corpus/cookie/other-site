@@ -1,0 +1,7 @@
+u0
+xa=1
+xb=2; SameSite=None
+xc=3; SameSite=None; Secure
+xd=4; SameSite=Strict
+se=5; SameSite=Lax
+sf=6; SameSite=Bogus

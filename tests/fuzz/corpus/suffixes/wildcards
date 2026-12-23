@@ -1,0 +1,15 @@
+*
+*.a
+*.*.b
+!x.*.b
+a.*.c
+====
+a
+x.a
+y.x.a
+q.b
+x.q.b
+z.x.q.b
+m.c
+a.m.c
+n.a.m.c

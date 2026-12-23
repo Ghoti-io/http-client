@@ -7,7 +7,7 @@ C++, and is part of the [Ghoti.io suite](https://github.com/Ghoti-io/suite).
 
 ## What's planned
 
-- Cookies and a cache.
+- A cache.
 
 It is built on [HTTP](https://github.com/Ghoti-io/http),
 [Net](https://github.com/Ghoti-io/net) and
@@ -41,6 +41,12 @@ The library has not had its first release, so all of this can still change.
 - WebSockets, over HTTP/1.1 or as a stream of an HTTP/2 connection, with pings, limits and
   the closing handshake done for you, in
   [`websocket.h`](include/ghoti.io/http-client/websocket.h).
+- Cookies, once you give a client a jar, in
+  [`cookies.h`](include/ghoti.io/http-client/cookies.h). A jar needs a copy of the
+  [Public Suffix List](https://publicsuffix.org/), which you supply and keep up to date;
+  without one a cookie goes back only to the host that set it.
+- Hosts that ask for TLS get it from then on (HSTS), and jars and known hosts can be saved
+  and loaded, in [`hsts.h`](include/ghoti.io/http-client/hsts.h).
 - A small response in one call: `ghcli_fetch()` in
   [`fetch.h`](include/ghoti.io/http-client/fetch.h).
 - The same from a fiber, with calls that wait, in

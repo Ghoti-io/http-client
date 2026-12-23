@@ -1,0 +1,12 @@
+u0
+tmax-age=100; includeSubDomains
+u1
+tmax-age=100
+u2
+tmax-age="31536000";preload
+u5
+tmax-age=1;max-age=2
+tincludeSubDomains
+tmax-age=0
+u8
+tmax-age=5

@@ -187,6 +187,7 @@ typedef struct GHCLI_WsOptions {
   uint64_t open_ms;
   const GNIO_AddressRule * address_rule; ///< As ::GHCLI_RequestOptions.address_rule.
   GHCLI_Credentials * credentials;       ///< As ::GHCLI_RequestOptions.credentials.
+  const GHCLI_Url * site;                ///< As ::GHCLI_RequestOptions.site.
   /** ::GHCLI_PROTOCOL_ANY is said above. ::GHCLI_PROTOCOL_HTTP2 opens a connection if there
    *  is none, and fails with ::GHCLI_ERR_UNSUPPORTED if its server does not take
    *  WebSockets. */

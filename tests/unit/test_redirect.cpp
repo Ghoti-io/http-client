@@ -58,7 +58,7 @@ struct Step {
       EXPECT_EQ(ghttp_headers_add(fields, "Location", l.c_str()), GHTTP_OK);
     }
     const GHCLI_RedirectFacts f = {status, fields, url.u, method.data(), method.size(),
-        content, repeatable, secure, followed, &policy};
+        content, repeatable, secure, followed, nullptr, &policy};
     GHCLI_RedirectHow how;
     EXPECT_EQ(ghcli_redirect_decide(&f, ghcli_allocator_default(), &how), GHCLI_OK);
     ghttp_headers_destroy(fields);

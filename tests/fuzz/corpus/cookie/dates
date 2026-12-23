@@ -1,0 +1,7 @@
+u0
+sa=1; Expires=Fri, 01 Jan 2100 00:00:00 GMT
+sb=2; Expires=1 1 70 0:0:0 jan
+sc=3; Max-Age=99999999999999999999
+sd=4; Max-Age=-1
+se=5; Max-Age=abc
+sf=6; Expires=Sun, 06-Nov-94 08:49:37 GMT

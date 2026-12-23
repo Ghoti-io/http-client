@@ -699,6 +699,13 @@ int ghcli_link_is_localhost(const GHCLI_Url * u) {
       (len == n || u->host[len - n - 1] == '.');
 }
 
+int ghcli_link_is_here(const GHCLI_Url * u) {
+  static const uint8_t loopback[16] = {[15] = 1};
+  return (u->host_kind == GHCLI_HOST_IPV4 && u->address[0] == 127) ||
+      (u->host_kind == GHCLI_HOST_IPV6 && memcmp(u->address, loopback, 16) == 0) ||
+      ghcli_link_is_localhost(u);
+}
+
 const char * ghcli_link_host(
     const GHCLI_Url * u, char room[GHCLI_LITERAL_MAX], size_t * out_len) {
   if (u->host_kind != GHCLI_HOST_IPV6 || u->host_len + 2 > GHCLI_LITERAL_MAX) {

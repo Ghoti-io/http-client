@@ -50,6 +50,10 @@ static int is_token68(char c) {
   return is_alnum(c) || (c != '\0' && strchr("-._~+/", c) != NULL);
 }
 
+int ghcli_auth_is_token(char c) {
+  return is_token(c);
+}
+
 int ghcli_auth_is(const char * a, const char * b) {
   size_t i = 0;
   while (a[i] != '\0' && lower(a[i]) == lower(b[i])) {

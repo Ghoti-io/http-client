@@ -1,0 +1,13 @@
+u0
+sa=1; Domain=.example.com
+sb=2; Domain=com
+sc=3; Domain=deep.a.example.com
+u5
+sd=4; Domain=co.uk
+u6
+se=5; Domain=co.uk
+u8
+sf=6; Domain=127.0.0.1
+sg=7; Domain=0.0.1
+u9
+sh=8; Domain=[::1]

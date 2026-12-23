@@ -29,6 +29,8 @@
 
 #include "redirect.h"
 
+#include "../state/state.h"
+
 #include <ghoti.io/cutil/allocator.h>
 
 #include <string.h>
@@ -104,6 +106,12 @@ static GHCLI_Result find_place(const GHCLI_RedirectFacts * f,
   GHCLI_Url * to = NULL;
   GHCLI_Result r = ghcli_url_resolve(f->url, place.value, place.value_len,
       GHCLI_REFERENCE_LOCATION, allocator, &to);
+  if (r == GHCLI_OK && ghcli_hsts_applies(f->hsts, to)) {
+    GHCLI_Url * safe = NULL;
+    r = ghcli_hsts_upgrade(to, allocator, &safe);
+    ghcli_url_free(to);
+    to = safe;
+  }
   if (r != GHCLI_OK) {
     return r == GHCLI_ERR_OOM ? r : GHCLI_OK;
   }

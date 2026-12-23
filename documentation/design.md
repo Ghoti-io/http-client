@@ -59,6 +59,8 @@ that first follows it.
 | RFC 1952, 7932, 8878, 9659 | gzip, brotli, zstd, and the largest window of zstd in HTTP |
 | RFC 6066 | the name a TLS client says it wants |
 | RFC 6455, 7692, 8441 | WebSockets, their compression, and over HTTP/2 |
+| draft-ietf-httpbis-rfc6265bis-22 | cookies; it is to replace RFC 6265 |
+| RFC 6797 | hosts that want TLS (HSTS) |
 | RFC 6750, 7616, 7617, 8187 | Bearer, Digest and Basic, and how Digest writes a name in Unicode |
 | RFC 6761 | what `localhost` means |
 | RFC 7541 | which fields HTTP/2 must not compress |
@@ -132,11 +134,18 @@ build.
   *Authentication*.
 - Proxies, by rules, by a function or as the environment says (*Proxies*).
 - WebSockets, `GHCLI_WebSocket`, over either version (*WebSockets*).
+- Cookies, `GHCLI_Cookies`, the list of public suffixes that they need, `GHCLI_Suffixes`, and
+  the hosts that want TLS, `GHCLI_Hsts` (*Cookies* and *Hosts that want TLS*).
 - Unit tests of all of the above; fuzz harnesses for the URL reader,
   `tests/fuzz/fuzz_url.cpp`, the two engines, `fuzz_h1_client.cpp` and `fuzz_h2_client.cpp`,
   the decoding of content, `fuzz_decode.cpp`, challenges with the answers to them,
-  `fuzz_challenge.cpp`, and what comes from outside about proxies, `fuzz_proxy.cpp`; and the
-  gates `make test` runs.
+  `fuzz_challenge.cpp`, what comes from outside about proxies, `fuzz_proxy.cpp`, cookies and
+  hosts that want TLS, `fuzz_cookie.cpp`, and lists of public suffixes, `fuzz_suffixes.cpp`;
+  and the gates `make test` runs.
+- `make check-cookies` runs the cookie cases of the web platform tests, and those of the Public
+  Suffix List, against a jar (`tools/oracle/cookies.mjs`). It is not part of `make test`,
+  because it needs Node.js and cases that `tools/specs/fetch.sh` fetches. A case that the jar
+  answers otherwise is listed with its reason in `cookies-known-differences.tsv`.
 - `make check-interop` runs the client against nginx, Apache httpd, Go's `net/http`,
   nghttpd, Caddy, httpbin, the test servers of OpenSSL and GnuTLS, and
   `http-server`'s echo example, and compares the redirects it follows with curl's. All but the last are in one image, built by
@@ -683,6 +692,58 @@ learn the rest.
 
 **Left out.** Extensions other than permessage-deflate, and messages kept for a connection that is made
 again: what the server had is known only to the application.
+
+## Cookies
+
+`src/state/cookies.c` is a jar, which is there only when a client is given one. Several clients
+may share it. It follows the draft step by step: reading a field (section 5.6), dates in their
+loose form (5.1.1), what is kept (5.7) and what goes with a request, and in which order (5.8).
+
+**When.** `Set-Cookie` is taken from every final head, those of redirects, of challenges and of
+answers that are tried again too, and not from a 1xx, from trailers, or from a proxy that refuses a tunnel.
+A `Cookie` field is made for every exchange, so what a redirect sets goes with the request it leads
+to. One that the caller wrote is sent alone, and what the jar has is not added to it. When there
+is no memory for a cookie the request fails: one that is silently missing would look like a
+server's mistake.
+
+**Public suffixes.** A jar needs a list, or it has to be said that there is none
+(`without_suffixes`): forgetting it would let `co.uk` set cookies for every company below it.
+Without a list, a cookie with a `Domain` is kept for the very host that set it. The library has no
+list of its own, because one that is built in is as old as the program.
+
+**Who caused a request.** `SameSite` is about that, and a library cannot know. `site` in a
+request's options names the page or program, and `navigation` says that a page is opened. When
+nothing is said the request is as one that a person typed in, so every cookie goes. After a
+redirect it is the URL that is asked then that counts, and not those before it, as section 5.2 has it.
+
+**Room.** 3,000 cookies in all and 50 of a domain. The expired go first, then those of a domain
+that has too many, and then the longest unused; of each kind those without `Secure` before those with it.
+
+**Where browsers and the draft differ.** Where the browsers agree with each other, the jar does as
+they do, and each time that is the stricter: a `Domain` that is a dot alone is refused; a `__Host-`
+cookie has to say `Path=/`, where the draft would let an empty one do; and the prefixes `__Http-` and
+`__Host-Http-`, which only the draft that comes after has, promise that no script set the cookie.
+Left out are partitioned cookies, which are not in the draft, and "Lax-allowing-unsafe" (section
+5.6.7.2), which a user agent may have for a while, and which sends a new cookie without `SameSite`
+with another site's POST.
+
+**Secrets.** What a cookie says is overwritten when it goes, and is in no report. A saved jar has
+all of them in the clear, which `cookies.h` says.
+
+## Hosts that want TLS
+
+`src/state/hsts.c` holds the hosts whose `Strict-Transport-Security` field said so (RFC 6797). A
+client has a store of its own unless it is given one, or told `without_hsts`. An `http:` or `ws:`
+URL of such a host becomes `https:` or `wss:` before anything is sent, and before a redirect is judged; port 80
+becomes 443 and any other stays (section 8.3). Without TLS in the client such a request fails:
+sending it in the clear is what the host asked to be protected from.
+
+The field counts only over TLS, never from an address, and only the first of several (section
+8.1). A name with a dot at its end is the same as without. There is room for 10,000 hosts, and the
+oldest goes first. There is no list built in; `ghcli_hsts_add()` and loading do what one would.
+
+Both stores are saved and loaded through a callback, as text whose first line has its version. Text
+that is not as it was written is refused whole, with the number of the line.
 
 ## Where a request may go
 

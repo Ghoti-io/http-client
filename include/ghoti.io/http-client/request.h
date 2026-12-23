@@ -155,7 +155,8 @@ typedef enum GHCLI_Cause {
   /** An address rule or the client's `allow` refused the place, or there is a rule and a
    *  proxy, and no ::GHCLI_ClientConfig.proxy_past_rule. */
   GHCLI_CAUSE_POLICY,
-  /** A secret would have gone to an `http:` server; auth.h. */
+  /** A secret would have gone to an `http:` server; auth.h. Or the host wants TLS and the
+   *  client has ::GHCLI_TLS_NONE; hsts.h. */
   GHCLI_CAUSE_INSECURE,
   GHCLI_CAUSE_RESOLVE,  ///< The name has no address, or could not be looked up.
   GHCLI_CAUSE_CONNECT,  ///< No address could be connected to.
@@ -352,6 +353,10 @@ typedef struct GHCLI_RequestOptions {
   int as_sent; ///< Do not ask for coded content, and tell what comes as it is.
   /** Who asks, instead of what the client has; NULL is the client's (auth.h). */
   GHCLI_Credentials * credentials;
+  /** What caused this request, for cookies (::GHCLI_CookieUse.site); copied. NULL is the
+   *  user. */
+  const GHCLI_Url * site;
+  int navigation; ///< It opens a page of its own (::GHCLI_CookieUse.navigation).
   GHCLI_Protocol protocol; ///< Which version of HTTP.
   /** This request's own ::GHCLI_Timeouts.request_ms; 0 is the client's. */
   uint64_t request_ms;
@@ -389,8 +394,8 @@ GHCLI_API GHCLI_Result ghcli_request_create(GHCLI_Client * client,
 GHCLI_API GHCLI_Result ghcli_request_start(GHCLI_Request * request, GCU_Loop * loop);
 
 /**
- * @brief Where a request goes, or went: the URL it was made with until a redirect is
- *        followed, and then that one's.
+ * @brief Where a request goes, or went: the URL it was made with, with `https:` if its host
+ *        wants that (hsts.h), until a redirect is followed, and then that one's.
  *
  * @param request The request.
  * @return The URL, valid until a redirect is followed or the request is released; NULL

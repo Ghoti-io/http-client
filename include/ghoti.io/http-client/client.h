@@ -32,7 +32,9 @@
 #include <ghoti.io/http-client/macros.h>
 
 #include <ghoti.io/http-client/allocator.h>
+#include <ghoti.io/http-client/cookies.h>
 #include <ghoti.io/http-client/core.h>
+#include <ghoti.io/http-client/hsts.h>
 #include <ghoti.io/http-client/limits.h>
 #include <ghoti.io/http-client/proxy.h>
 #include <ghoti.io/http-client/redirect.h>
@@ -94,6 +96,11 @@ typedef struct GHCLI_ClientConfig {
   GHCLI_Protocol protocol;
   /** Who asks, where servers want to know; NULL for nobody (auth.h). */
   GHCLI_Credentials * credentials;
+  /** Where cookies are kept; NULL, the default, for none (cookies.h). */
+  GHCLI_Cookies * cookies;
+  /** Which hosts want TLS; NULL for a store of the client's own (hsts.h). */
+  GHCLI_Hsts * hsts;
+  int without_hsts; ///< Remember none, and `hsts` is NULL.
   /** The `http:` origins that secrets may go to all the same, as URLs: anyone on the way
    *  can read them (RFC 10095 section 3.3). Copied. */
   const char * const * cleartext_origins;

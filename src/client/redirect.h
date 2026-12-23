@@ -30,6 +30,7 @@
 
 #include <ghoti.io/http-client/macros.h>
 
+#include <ghoti.io/http-client/hsts.h>
 #include <ghoti.io/http-client/redirect.h>
 
 #include <ghoti.io/http/headers.h>
@@ -54,6 +55,7 @@ typedef struct GHCLI_RedirectFacts {
   int repeatable; ///< which can be sent again.
   int secure;     ///< The client can ask `https:`.
   uint32_t followed; ///< So many already.
+  GHCLI_Hsts * hsts; ///< Which hosts want TLS; NULL for none.
   const GHCLI_RedirectPolicy * policy;
 } GHCLI_RedirectFacts;
 
