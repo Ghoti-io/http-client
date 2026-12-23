@@ -61,6 +61,9 @@ struct Peer {
   int stage = 0;       // the test's
   bool closing = false;
   bool ended = false;
+  GNIO_EndReason reason = GNIO_END_OPEN; // why
+  std::string name;                      // the server_name it sent
+  int certified = 0; // a certificate asked for after the handshake was given
 
   void write(const std::string & s) {
     pending += s;
@@ -70,6 +73,12 @@ struct Peer {
   void close() {
     closing = true;
     flush();
+  }
+  // Close after what is written, without the close_notify that says it is all.
+  void cut() {
+    if (conn) {
+      (void)gnio_conn_close_truncated(conn, 1000, 1000, 1 << 20);
+    }
   }
   void abort() {
     if (conn) {
@@ -108,14 +117,17 @@ struct Server {
   GNIO_Server * server = nullptr;
   GNIO_Loop * attached = nullptr;
   uint16_t port = 0;
+  bool secure;
 
-  Server(Loop & l, std::function<void(Peer &)> f, const char * ip = "127.0.0.1") :
-      loop(l), on_data(std::move(f)) {
+  Server(Loop & l, std::function<void(Peer &)> f, const char * ip = "127.0.0.1",
+      GNIO_TlsEndpoint * tls = nullptr) :
+      loop(l), on_data(std::move(f)), secure(tls != nullptr) {
     EXPECT_EQ(gnio_server_create(nullptr, &server), GNIO_OK);
     EXPECT_EQ(gnio_server_attach_loop(server, loop.gcu, &attached), GNIO_OK);
     GNIO_ListenerConfig c;
     std::memset(&c, 0, sizeof c);
     c.ctx = this;
+    c.tls = tls;
     c.on_accept = [](void * ctx, const GNIO_ConnInfo *, GNIO_ConnHandler * h,
                       void ** out_ctx) {
       Server * s = static_cast<Server *>(ctx);
@@ -123,17 +135,29 @@ struct Server {
       s->peers.back().server = s;
       *out_ctx = &s->peers.back();
       h->on_open = [](GNIO_Conn * conn, void * p) {
-        static_cast<Peer *>(p)->conn = conn;
+        Peer & peer = *static_cast<Peer *>(p);
+        peer.conn = conn;
+        const unsigned char * name = nullptr;
+        size_t len = 0;
+        if (gnio_conn_tls_server_name(conn, &name, &len) == GTLS_OK && len > 0) {
+          peer.name.assign(reinterpret_cast<const char *>(name), len);
+        }
       };
       h->on_data = [](GNIO_Conn *, void * p, const uint8_t * data, size_t len) {
         Peer & peer = *static_cast<Peer *>(p);
         peer.seen.append(reinterpret_cast<const char *>(data), len);
         peer.server->on_data(peer);
       };
+      h->on_tls_client_auth = [](GNIO_Conn *, void * p, GTLS_ClientAuthStatus s) {
+        Peer & peer = *static_cast<Peer *>(p);
+        peer.certified = s == GTLS_CLIENT_AUTH_AUTHENTICATED;
+        peer.server->on_data(peer);
+      };
       h->on_drain = [](GNIO_Conn *, void * p) { static_cast<Peer *>(p)->flush(); };
-      h->on_end = [](GNIO_Conn * conn, void * p, GNIO_EndReason) {
+      h->on_end = [](GNIO_Conn * conn, void * p, GNIO_EndReason why) {
         static_cast<Peer *>(p)->conn = nullptr;
         static_cast<Peer *>(p)->ended = true;
+        static_cast<Peer *>(p)->reason = why;
         gnio_conn_destroy(conn);
       };
       return GNIO_OK;
@@ -155,7 +179,7 @@ struct Server {
         [this] { return gnio_server_destroy(server, nullptr) == GNIO_OK; }));
   }
   std::string url(const std::string & path, const std::string & host = "127.0.0.1") {
-    return "http://" + host + ":" + std::to_string(port) + path;
+    return (secure ? "https://" : "http://") + host + ":" + std::to_string(port) + path;
   }
 };
 

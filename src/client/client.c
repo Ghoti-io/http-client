@@ -50,6 +50,7 @@ void ghcli_client_config_default(GHCLI_ClientConfig * config) {
     memset(config, 0, sizeof *config);
     ghcli_limits_default(&config->limits);
     ghcli_timeouts_default(&config->timeouts);
+    ghcli_tls_settings_default(&config->tls);
   }
 }
 
@@ -61,6 +62,10 @@ static int take_apart(GHCLI_Client * c) {
     }
     c->dialer = NULL;
   }
+  if (!ghcli_tls_destroy(c->tls)) {
+    return 0;
+  }
+  c->tls = NULL;
   if (c->user_agent != NULL) {
     gcu_allocator_free(c->alloc, c->user_agent);
     c->user_agent = NULL;
@@ -91,8 +96,20 @@ static GHCLI_Result make_dialer(GHCLI_Client * c, const GHCLI_ClientConfig * con
                                   : GHCLI_ERR_INTERNAL;
 }
 
-GHCLI_Result ghcli_client_create(
-    const GHCLI_ClientConfig * config, GHCLI_Client ** out_client) {
+static GHCLI_Result make_tls(
+    GHCLI_Client * c, const GHCLI_ClientConfig * config, const char ** why) {
+  const GHCLI_TlsMaking with = {.base = c->base,
+      .budget = c->budget,
+      .resolver = config->resolver,
+      .handshake_ms = c->timeouts.handshake_ms};
+  return ghcli_tls_create(&config->tls, &with, &c->tls, why);
+}
+
+GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
+    GHCLI_Client ** out_client, const char ** out_problem) {
+  const char * unread;
+  const char ** why = out_problem ? out_problem : &unread;
+  *why = NULL;
   GHCLI_ClientConfig defaults;
   if (config == NULL) {
     ghcli_client_config_default(&defaults);
@@ -101,9 +118,12 @@ GHCLI_Result ghcli_client_create(
   const char * agent = config->user_agent ? config->user_agent : DEFAULT_USER_AGENT;
   const size_t agent_len = strlen(agent);
   if (out_client == NULL ||
-      ghcli_limits_validate(&config->limits, NULL) != GHCLI_OK ||
-      ghcli_timeouts_validate(&config->timeouts, NULL) != GHCLI_OK ||
-      !ghttp_field_is_sendable("User-Agent", 10, agent, agent_len)) {
+      ghcli_limits_validate(&config->limits, why) != GHCLI_OK ||
+      ghcli_timeouts_validate(&config->timeouts, why) != GHCLI_OK) {
+    return GHCLI_ERR_INVALID;
+  }
+  if (!ghttp_field_is_sendable("User-Agent", 10, agent, agent_len)) {
+    *why = "user_agent is no field value";
     return GHCLI_ERR_INVALID;
   }
   const GHCLI_Allocator * base =
@@ -130,6 +150,9 @@ GHCLI_Result ghcli_client_create(
     if (c->user_agent != NULL) {
       memcpy(c->user_agent, agent, agent_len + 1);
       result = make_dialer(c, config);
+    }
+    if (result == GHCLI_OK) {
+      result = make_tls(c, config, why);
     }
   }
   if (result != GHCLI_OK) {

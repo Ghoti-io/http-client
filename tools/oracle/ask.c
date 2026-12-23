@@ -24,11 +24,14 @@
  * One request for the interoperability cases (interop.py), and what became of it in one
  * line of `name=value`, separated by tabs:
  *
- *     ask [--size N | --stream N] [--expect] [--sum] [--field NAME VALUE] METHOD URL
+ *     ask [--size N | --stream N] [--expect] [--sum] [--field NAME VALUE]
+ *         [--ca FILE] [--cert FILE KEY] [--twice] METHOD URL
  *
  * `--size` sends N octets of a declared length and `--stream` as many without one; both
  * are the text the servers have as a file. `--sum` adds a trailer. The content that comes
- * back is reported by its length and its FNV-1a hash.
+ * back is reported by its length and its FNV-1a hash. `--ca` trusts one root, without which
+ * nothing is trusted, and `--cert` is a certificate for the URL's origin, all in DER.
+ * `--twice` makes the request twice and reports the second.
  */
 
 #include <ghoti.io/http-client/http-client.h>
@@ -136,6 +139,54 @@ static void on_end(void * user, GHCLI_Request * r, const GHCLI_End * end) {
   a->done = 1;
 }
 
+// The whole of a small file; the memory goes with the process.
+static size_t slurp(const char * path, void ** out) {
+  static unsigned char all[4][8192];
+  static size_t used;
+  FILE * f = used < 4 ? fopen(path, "rb") : NULL;
+  if (f == NULL) {
+    return 0;
+  }
+  *out = all[used];
+  const size_t n = fread(all[used++], 1, sizeof all[0], f);
+  (void)fclose(f);
+  return n;
+}
+
+// What of TLS the options said. Returns 0 for a file that is not what it should be.
+static int set_tls(GHCLI_TlsSettings * tls, const GHCLI_Url * url, const char * ca,
+    const char * cert, const char * key) {
+  static GHCLI_TlsIdentity id;
+  static const void * chain[1];
+  static size_t len;
+  void * der = NULL;
+  tls->trust = GHCLI_TLS_NONE;
+  if (ca == NULL) {
+    return 1;
+  }
+  GCERT_TrustStore * roots = NULL;
+  size_t n = slurp(ca, &der);
+  if (gcert_trust_new(NULL, NULL, &roots) != GCERT_OK ||
+      gcert_trust_add_der(roots, der, n) != GCERT_OK) {
+    return 0;
+  }
+  tls->trust = GHCLI_TLS_TRUST_GIVEN;
+  tls->trust_store = roots;
+  if (cert != NULL) {
+    GCERT_Key * private_key = NULL;
+    n = slurp(key, &der);
+    if (gcert_key_from_pkcs8(NULL, der, n, &private_key) != GCERT_OK) {
+      return 0;
+    }
+    len = slurp(cert, &der);
+    chain[0] = der;
+    id = (GHCLI_TlsIdentity){url->host, url->port, chain, &len, 1, private_key};
+    tls->identities = &id;
+    tls->identity_count = 1;
+  }
+  return 1;
+}
+
 int main(int argc, char ** argv) {
   Ask a;
   memset(&a, 0, sizeof a);
@@ -143,12 +194,23 @@ int main(int argc, char ** argv) {
   GHCLI_RequestOptions o;
   memset(&o, 0, sizeof o);
   GHCLI_Field field = {NULL, 0, NULL, 0, 0};
+  const char * ca = NULL;
+  const char * cert = NULL;
+  const char * key = NULL;
+  int times = 1;
   int i = 1;
   for (; i < argc && strncmp(argv[i], "--", 2) == 0; i++) {
     if (strcmp(argv[i], "--expect") == 0) {
       o.expect_continue = 1;
     } else if (strcmp(argv[i], "--sum") == 0) {
       a.sum = 1;
+    } else if (strcmp(argv[i], "--twice") == 0) {
+      times = 2;
+    } else if (strcmp(argv[i], "--ca") == 0 && i + 1 < argc) {
+      ca = argv[++i];
+    } else if (strcmp(argv[i], "--cert") == 0 && i + 2 < argc) {
+      cert = argv[++i];
+      key = argv[++i];
     } else if (strcmp(argv[i], "--field") == 0 && i + 2 < argc) {
       field = (GHCLI_Field){
           argv[i + 1], strlen(argv[i + 1]), argv[i + 2], strlen(argv[i + 2]), 0};
@@ -183,25 +245,38 @@ int main(int argc, char ** argv) {
   GHCLI_Result r =
       ghcli_url_parse(argv[i + 1], strlen(argv[i + 1]), NULL, &url);
   o.url = url;
-  if (r != GHCLI_OK || gcu_loop_create(&loop, NULL) != GCU_LOOP_OK ||
-      (r = ghcli_client_create(&config, &client)) != GHCLI_OK ||
-      (r = ghcli_request_create(client, &o, &request)) != GHCLI_OK ||
-      (r = ghcli_request_start(request, loop)) != GHCLI_OK) {
-    fprintf(stderr, "ask: %s\n", ghcli_result_string(r));
+  const char * problem = NULL;
+  if (r != GHCLI_OK || !set_tls(&config.tls, url, ca, cert, key) ||
+      gcu_loop_create(&loop, NULL) != GCU_LOOP_OK ||
+      (r = ghcli_client_create(&config, &client, &problem)) != GHCLI_OK) {
+    fprintf(stderr, "ask: %s\n", problem != NULL ? problem : ghcli_result_string(r));
     return 2; // What was made goes with the process.
   }
-  while (!a.done) {
-    (void)gcu_loop_run_once(loop, 1000);
+  const Ask fresh = a;
+  for (int n = 0; n < times; n++) {
+    a = fresh;
+    if ((r = ghcli_request_create(client, &o, &request)) != GHCLI_OK ||
+        (r = ghcli_request_start(request, loop)) != GHCLI_OK) {
+      fprintf(stderr, "ask: %s\n", ghcli_result_string(r));
+      return 2;
+    }
+    while (!a.done) {
+      (void)gcu_loop_run_once(loop, 1000);
+    }
+    ghcli_request_release(request);
   }
-  ghcli_request_release(request);
   while (ghcli_client_destroy(client) != GHCLI_OK) {
     (void)gcu_loop_run_once(loop, 10);
   }
   (void)gcu_loop_destroy(loop);
   ghcli_url_free(url);
   printf("status=%d\tcause=%s\tphase=%s\tprocessed=%d\tbytes=%" PRIu64
-         "\thash=%016" PRIx64 "\tinterim=%d\tstopped=%d\tread=%s\tserver=%s\n",
+         "\thash=%016" PRIx64 "\tinterim=%d\tstopped=%d\tread=%s\tserver=%s"
+         "\ttls=%04x\tresumed=%d\tshown=%d\tfailure=%d\talert=%u\n",
       a.status, ghcli_cause_string(a.end.cause), ghcli_phase_string(a.end.phase),
-      (int)a.end.processed, a.bytes, a.hash, a.interim, a.stopped, a.read, a.server);
+      (int)a.end.processed, a.bytes, a.hash, a.interim, a.stopped, a.read, a.server,
+      (unsigned)a.end.tls.version, a.end.tls.resumed,
+      a.end.tls.client_auth == GTLS_CLIENT_AUTH_AUTHENTICATED,
+      (int)a.end.tls.failure, a.end.tls.alert_received);
   return 0;
 }

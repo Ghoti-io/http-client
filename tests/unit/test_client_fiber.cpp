@@ -36,7 +36,10 @@ struct World {
   bool done = false;
 
   World() {
-    EXPECT_EQ(ghcli_client_create(nullptr, &client), GHCLI_OK);
+    GHCLI_ClientConfig config;
+    ghcli_client_config_default(&config);
+    config.tls.trust = GHCLI_TLS_NONE;
+    EXPECT_EQ(ghcli_client_create(&config, &client, nullptr), GHCLI_OK);
     EXPECT_EQ(gnio_fiber_scheduler_loop(loop.gcu, &scheduler), GNIO_OK);
   }
   ~World() {

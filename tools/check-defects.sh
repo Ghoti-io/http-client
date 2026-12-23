@@ -1321,8 +1321,8 @@ plant client-allow-not-asked src/client/request.c testClient \
 # No timer is set for the time of the whole request.
 plant client-request-untimed src/client/request.c testClient \
   'ClientLimits.EachTimeLimitIsNamed @ request-ms' \
-    '  if (r->engine != NULL && r->total_at < at) {' \
-    '  if (r->engine != NULL && r->total_at < at && at == 0) {'
+    '  if (r->conn != NULL && r->total_at < at) {' \
+    '  if (r->conn != NULL && r->total_at < at && at == 0) {'
 
 # One connection more than the limit.
 plant client-connections-uncapped src/client/request.c testClient \
@@ -1376,8 +1376,8 @@ plant client-destroyed-in-use src/client/client.c testClient \
 # A User-Agent may split the head.
 plant client-agent-unchecked src/client/client.c testClient \
   'ClientRefuses.SettingsItCannotUse @ agent-checked' \
-    '      !ghttp_field_is_sendable("User-Agent", 10, agent, agent_len)) {' \
-    '      agent_len > 9999) {'
+    '  if (!ghttp_field_is_sendable("User-Agent", 10, agent, agent_len)) {' \
+    '  if (agent_len > (size_t)1 << 20) {'
 
 # A request is not judged until it is sent.
 plant client-request-unchecked src/client/request.c testClient \
@@ -1414,6 +1414,245 @@ plant client-fiber-cut-hidden src/client/fiber.c testClient_fiber \
     '    return GHCLI_OK;
   }
   const size_t n'
+
+# ---- TLS ------------------------------------------------------------------------
+
+# Every certificate is checked for one name.
+plant client-tls-one-name src/client/request.c testClient_tls \
+  'ClientTls.TheHostInTheUrlIsTheOneChecked @ tls-host-checked' \
+    '  o->tls_host = u->host;
+  o->tls_host_len = u->host_len;
+' \
+    '  o->tls_host = "server.test";
+  o->tls_host_len = 11;
+' \
+    '  if (u->host_kind == GHCLI_HOST_NAME && u->host_len > 1 &&
+      u->host[u->host_len - 1] == '\''.'\'') {' \
+    '  if (u->host_len == 0) {'
+
+# An expired certificate is told as a failure of TLS.
+plant client-tls-expired-unnamed src/client/tls.c testClient_tls \
+  'ClientTls.EachBadCertificateHasItsCauseAndNothingIsSent @ tls-cause' \
+    '  case GTLS_ERR_CERT_EXPIRED:
+    return GHCLI_CAUSE_CERT_EXPIRED;
+' \
+    ''
+
+# A system without roots makes a client that trusts nobody.
+plant client-tls-empty-system src/client/tls.c testClient_tls \
+  'ClientTls.TheSystemsRootsAreTheDefault @ tls-no-roots' \
+    '    if (r != GCERT_OK || gcert_trust_count(t->roots) == 0) {' \
+    '    if (r != GCERT_OK && gcert_trust_count(t->roots) != 0) {'
+
+# The application's own check is forgotten.
+plant client-tls-policy-dropped src/client/tls.c testClient_tls \
+  'ClientTls.TheApplicationMayRefuseAServer @ tls-policy' \
+    '  c->peer_policy = s->peer_policy;
+  c->peer_policy_user = s->peer_policy_user;
+' \
+    ''
+
+# A connection that ends in the handshake is told as a cut response.
+plant client-tls-close-is-a-cut src/client/request.c testClient_tls \
+  'ClientTls.AServerThatDoesNotSpeakItIsToldApart @ tls-closed-in-handshake' \
+    '    } else if (reason == GNIO_END_TLS_FAILED || r->engine == NULL) {
+      fail_tls(r);
+' \
+    '    } else if (reason == GNIO_END_TLS_FAILED) {
+      fail_tls(r);
+    } else if (r->engine == NULL) {
+      ghcli_request_fail(r, GHCLI_ERR_IO, GHCLI_CAUSE_CUT, NULL);
+'
+
+# A connection over TLS that is cut short is taken as a proper end.
+plant client-tls-cut-is-whole src/client/request.c testClient_tls \
+  'ClientTls.AConnectionCutShortIsNotTheEndOfTheContent @ tls-cut-short' \
+    '    (void)ghcli_engine_eof(r->engine, ghcli_now_ms(), r->eof == EOF_CLEAN);' \
+    '    (void)ghcli_engine_eof(r->engine, ghcli_now_ms(), r->eof != EOF_NONE);'
+
+# The time of a handshake is not named.
+plant client-tls-deadline-unnamed src/client/request.c testClient_tls \
+  'ClientTls.TheHandshakeIsTimedAndCanBeCanceled @ tls-handshake-timed' \
+    'GHCLI_CAUSE_TIMEOUT, "handshake_ms");' \
+    'GHCLI_CAUSE_TIMEOUT, NULL);'
+
+# The time of the whole request does not run during a handshake.
+plant client-tls-handshake-untimed src/client/request.c testClient_tls \
+  'ClientTls.TheHandshakeIsTimedAndCanBeCanceled @ tls-request-timed' \
+    '  if (r->conn != NULL && r->total_at < at) {' \
+    '  if (r->engine != NULL && r->total_at < at) {'
+
+# The versions set are not used.
+plant client-tls-versions-ignored src/client/tls.c testClient_tls \
+  'ClientTls.TheVersionsAndSuitesAreTheApplicationsToSet @ tls-versions' \
+    '  c->versions = s->versions;
+' \
+    '  c->versions = GTLS_VERSION_TLS13 | GTLS_VERSION_TLS12;
+'
+
+# The suites set are not used.
+plant client-tls-suites-ignored src/client/tls.c testClient_tls \
+  'ClientTls.TheVersionsAndSuitesAreTheApplicationsToSet @ tls-suites' \
+    '  if (s->suites != NULL) {
+    c->suites = s->suites;
+    c->suite_count = s->suite_count;
+  }
+' \
+    ''
+
+# A certificate is shown to every origin.
+plant client-identity-everywhere src/client/tls.c testClient_tls \
+  'ClientIdentity.IsShownToItsOriginAndToNoOther @ identity-elsewhere' \
+    '    if (fits(&t->endpoints[i], url)) {' \
+    '    if (fits(&t->endpoints[i], url) || url != NULL) {'
+
+# A failure of TLS after the handshake is told as a cut response.
+plant client-tls-late-is-a-cut src/client/request.c testClient_tls \
+  'ClientIdentity.OneTheServerRefusesIsToldAsSuch @ tls-fails-late' \
+    '    } else if (reason == GNIO_END_TLS_FAILED || r->engine == NULL) {' \
+    '    } else if (r->engine == NULL) {'
+
+# A server cannot ask for a certificate after the handshake.
+plant client-identity-not-later src/client/tls.c testClient_tls \
+  'ClientIdentity.MayBeAskedForAfterTheHandshake @ identity-later' \
+    '    c->post_handshake_auth = (s->versions & GTLS_VERSION_TLS13) != 0;
+' \
+    ''
+
+# An identity is for every port of its host.
+plant client-identity-any-port src/client/tls.c testClient_tls \
+  'ClientIdentity.IsMatchedByHostAndPort @ identity-port' \
+    '  if (e->port != url->port) {
+    return 0;
+  }
+' \
+    ''
+
+# A wildcard stands for more than one label.
+plant client-identity-deep src/client/tls.c testClient_tls \
+  'ClientIdentity.IsMatchedByHostAndPort @ identity-one-label' \
+    '    len -= (size_t)(dot - host);
+    host = dot;
+' \
+    '    if (len > strlen(want)) {
+      host += len - strlen(want);
+      len = strlen(want);
+    }
+'
+
+# The application may choose an identity there is not.
+plant client-identity-past-the-last src/client/tls.c testClient_tls \
+  'ClientIdentity.MayBeChosenByTheApplication @ identity-out-of-range' \
+    '    return chosen < t->count - 1 ? chosen + 1 : 0;' \
+    '    return chosen < t->count ? chosen + 1 : 0;'
+
+# A fetch may take as long as the handshake.
+plant client-fetch-past-the-handshake src/client/tls.c testClient_tls \
+  'ClientTls.SettingsItCannotUseAreExplained @ fetch-within-handshake' \
+    '  if (s->revocation_fetch.fetch_ms >= with->handshake_ms) {' \
+    '  if (s->revocation_fetch.fetch_ms > with->handshake_ms) {'
+
+# Sessions are kept and not offered.
+plant client-session-unused src/client/request.c testClient_tls \
+  'ClientSessions.TheNextConnectionResumes @ session-resumed' \
+    '  o->session = all == NULL ? NULL
+' \
+    '  o->session = all != NULL || all == NULL ? NULL
+'
+
+# A session is kept for a port, whatever the host.
+plant client-session-any-host src/client/sessions.c testClient_tls \
+  'ClientSessions.AreKeptByOriginAndIdentity @ session-host' \
+    ' &&
+      e->host_len == url->host_len && memcmp(e->host, url->host, e->host_len) == 0;' \
+    ';' \
+    '    h = (h ^ (unsigned char)host[i]) * 16777619u;
+' \
+    '    (void)host;
+'
+
+# A session is kept for a host, whatever the port.
+plant client-session-any-port src/client/sessions.c testClient_tls \
+  'ClientSessions.AreKeptByOriginAndIdentity @ session-port' \
+    '  return e->endpoint == endpoint && e->port == url->port &&
+' \
+    '  return e->endpoint == endpoint &&
+' \
+    '  h = (h ^ port) * 16777619u;
+' \
+    '  (void)port;
+'
+
+# A session made with one certificate is offered with another.
+plant client-session-any-identity src/client/sessions.c testClient_tls \
+  'ClientSessions.AreKeptByOriginAndIdentity @ session-identity' \
+    '  return e->endpoint == endpoint && e->port == url->port &&
+' \
+    '  (void)endpoint;
+  return e->port == url->port &&
+' \
+    '  h = (h ^ (uint32_t)endpoint) * 16777619u;
+' \
+    '  (void)endpoint;
+'
+
+# A session past its time is offered.
+plant client-session-stale src/client/sessions.c testClient_tls \
+  'ClientSessions.AreKeptByOriginAndIdentity @ session-expired' \
+    '        info.expires <= unix_s) {' \
+    '        info.expires <= 0) {
+      (void)unix_s;'
+
+# One origin may fill the store.
+plant client-session-many-an-origin src/client/sessions.c testClient_tls \
+  'ClientSessions.AreBoundedTheOldestGoingFirst @ session-two-an-origin' \
+    '++same > GHCLI_SESSIONS_PER_ORIGIN) {' \
+    '++same > 1000) {'
+
+# The store grows without end.
+plant client-session-unbounded src/client/sessions.c testClient_tls \
+  'ClientSessions.AreBoundedTheOldestGoingFirst @ session-bounded' \
+    '  if (s->count == s->max) {' \
+    '  if (s->count == SIZE_MAX) {'
+
+# Sessions outlive a failure of their origin's TLS.
+plant client-session-kept-on-failure src/client/request.c testClient_tls \
+  'ClientSessions.OfAnOriginWhoseTlsFailsAreForgotten @ session-forgotten' \
+    '    ghcli_sessions_forget(all, r->endpoint, r->url);' \
+    '    (void)ghcli_sessions_count(all);'
+
+# The fetcher is made and not used.
+plant client-revocation-not-fetched src/client/tls.c testClient_tls \
+  'ClientRevocation.ARevokedCertificateIsRefused @ revocation-fetched' \
+    '    c->revocation_fetch = GTLS_REVOCATION_FETCH_ON;
+' \
+    ''
+
+# The hard mode is not passed on.
+plant client-revocation-always-soft src/client/tls.c testClient_tls \
+  'ClientRevocation.TheHardModeRefusesWhatNothingSays @ revocation-hard' \
+    '  c->revocation_mode = s->revocation;
+' \
+    ''
+
+# The evidence fetched is thrown away.
+plant client-revocation-forgotten src/client/tls.c testClient_tls \
+  'ClientRevocation.WhatWasFetchedIsKept @ revocation-kept' \
+    '  ec.revocation_store = t->evidence_ref;
+' \
+    ''
+
+# Revocation is fetched from wherever the certificate says.
+plant client-revocation-anywhere src/client/tls.c testClient_tls \
+  'ClientRevocation.IsFetchedFromPublicAddressesOnly @ revocation-address-rule' \
+    '  c.address_rule = s->revocation_address_rule;' \
+    '  c.address_rule.allow = GNIO_ADDRESS_ALL;'
+
+# Memory that ran out while an identity was checked is told as a bad setting.
+plant client-identity-memory src/client/tls.c testClient_tls \
+  'ClientTls.EveryAllocationMayFail @ tls-memory' \
+    '    return r == GHCLI_ERR_OOM ? r : GHCLI_ERR_INVALID;' \
+    '    return GHCLI_ERR_INVALID;'
 
 # ---- Run what was queued above ---------------------------------------------------
 

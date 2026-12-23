@@ -11,14 +11,11 @@ PROJECT := http-client
 # error when it is not.  A library is listed only once this one uses a symbol
 # from it, so the list grows with the code: the commit that first calls into a
 # library adds it here, to EDGES_ALLOWED and to the suite manifest together.
-# Planned:
-#   tls - TLS on the connections it opens.
-#   certificate-fetch - the evidence that a server's certificate is revoked.
-DEPS := cutil unicode http net
+DEPS := cutil unicode certificate tls http net certificate-fetch
 
 # The Ghoti libraries this one may include or link (check-edges): exactly DEPS,
 # so an edge is allowed only once the suite manifest declares it.
-EDGES_ALLOWED := cutil|unicode|http|net
+EDGES_ALLOWED := cutil|unicode|certificate|tls|http|net|certificate-fetch
 
 BUILD ?= release
 # The build as given (release or debug), before the platform is prefixed to it

@@ -45,6 +45,7 @@
 #include <ghoti.io/http-client/macros.h>
 
 #include <ghoti.io/http-client/core.h>
+#include <ghoti.io/http-client/tls.h>
 #include <ghoti.io/http-client/url.h>
 
 #include <ghoti.io/cutil/loop.h>
@@ -110,6 +111,18 @@ typedef enum GHCLI_Cause {
   GHCLI_CAUSE_POLICY,   ///< An address rule or the client's `allow` refused the place.
   GHCLI_CAUSE_RESOLVE,  ///< The name has no address, or could not be looked up.
   GHCLI_CAUSE_CONNECT,  ///< No address could be connected to.
+  /** TLS failed for a reason that is not the server's certificate: `tls` says which,
+   *  and its `alert_received` that the server refused, a client certificate perhaps. */
+  GHCLI_CAUSE_TLS,
+  GHCLI_CAUSE_CERT_NAME,          ///< The server's certificate is for other names.
+  GHCLI_CAUSE_CERT_EXPIRED,       ///< It, or one above it, has expired.
+  GHCLI_CAUSE_CERT_NOT_YET_VALID, ///< It, or one above it, is not valid yet.
+  GHCLI_CAUSE_CERT_ISSUER,        ///< It does not lead to a trusted root.
+  GHCLI_CAUSE_CERT_REVOKED,       ///< It, or one above it, is revoked.
+  /** Nothing said whether it is revoked, and ::GTLS_REVOCATION_HARD wants to know. */
+  GHCLI_CAUSE_CERT_UNCHECKED,
+  GHCLI_CAUSE_CERT_INVALID, ///< It is malformed, or not for this use.
+  GHCLI_CAUSE_CERT_POLICY,  ///< ::GHCLI_TlsSettings.peer_policy refused it.
   GHCLI_CAUSE_PROTOCOL, ///< The server broke the protocol.
   GHCLI_CAUSE_CUT,      ///< The connection ended inside the response, or before it.
   GHCLI_CAUSE_LIMIT,    ///< A limit was passed; `setting` says which.
@@ -128,6 +141,7 @@ GHCLI_API const char * ghcli_cause_string(GHCLI_Cause cause);
 typedef enum GHCLI_Phase {
   GHCLI_PHASE_STARTING = 0, ///< Nothing was done yet.
   GHCLI_PHASE_CONNECTING,   ///< The name was looked up and its addresses tried.
+  GHCLI_PHASE_SECURING,     ///< The TLS handshake was under way.
   GHCLI_PHASE_SENDING,      ///< Its content was not all given over.
   GHCLI_PHASE_WAITING,      ///< It was sent, and no final head had come.
   GHCLI_PHASE_RECEIVING,    ///< The final head had come.
@@ -161,6 +175,7 @@ typedef struct GHCLI_End {
   /** What `net` said of connecting: the failure, the system's error, how many
    *  attempts, how long, and the address. All zero when nothing was dialed. */
   GNIO_DialReport dial;
+  GHCLI_TlsReport tls; ///< Of the connection. All zero without TLS.
 } GHCLI_End;
 
 // ---- The callbacks -----------------------------------------------------------------
@@ -236,7 +251,7 @@ typedef struct GHCLI_RequestOptions {
  *         method, field or combination that cannot be sent: `CONNECT`; a TRACE with
  *         content or a secret (RFC 9110 section 9.3.8); `expect_continue` without
  *         content; a field that the library writes, or that could split the head;
- *         ::GHCLI_ERR_UNSUPPORTED for `https:`, which this version does not speak;
+ *         ::GHCLI_ERR_UNSUPPORTED for `https:` with ::GHCLI_TLS_NONE;
  *         ::GHCLI_ERR_OOM, past ::GHCLI_Limits.max_memory_bytes too.
  */
 GHCLI_API GHCLI_Result ghcli_request_create(GHCLI_Client * client,

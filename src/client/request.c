@@ -54,7 +54,7 @@
 /** How the server's side of the connection ended. */
 typedef enum Eof {
   EOF_NONE = 0,
-  EOF_CLEAN, ///< With a FIN, after everything before it.
+  EOF_CLEAN, ///< With a FIN, and over TLS its close_notify, after everything before.
   EOF_CUT    ///< Any other way.
 } Eof;
 
@@ -100,7 +100,10 @@ struct GHCLI_Request {
   uint64_t total_at; // when request_ms has passed; GHCLI_NO_DEADLINE for never
   GNIO_Dial * dial;
   GNIO_DialReport report;
-  GNIO_Conn * conn;
+  GNIO_Conn * conn;  // with a count, from when it is open or its handshake begins
+  int conn_over;     // it has ended
+  size_t endpoint;   // the number of its TLS endpoint
+  GHCLI_TlsReport tls;
   int paused;
   Eof eof;
   int eof_told;
@@ -122,15 +125,16 @@ struct GHCLI_Request {
 
 const char * ghcli_cause_string(GHCLI_Cause cause) {
   static const char * const names[] = {"none", "policy", "resolve", "connect",
-      "protocol", "cut", "limit", "timeout", "refused", "canceled", "memory",
-      "internal"};
+      "tls", "cert-name", "cert-expired", "cert-not-yet-valid", "cert-issuer",
+      "cert-revoked", "cert-unchecked", "cert-invalid", "cert-policy", "protocol",
+      "cut", "limit", "timeout", "refused", "canceled", "memory", "internal"};
   _Static_assert(sizeof names / sizeof *names == GHCLI_CAUSE_COUNT, "a name each");
   return (unsigned)cause < GHCLI_CAUSE_COUNT ? names[cause] : "unknown";
 }
 
 const char * ghcli_phase_string(GHCLI_Phase phase) {
   static const char * const names[] = {
-      "starting", "connecting", "sending", "waiting", "receiving"};
+      "starting", "connecting", "securing", "sending", "waiting", "receiving"};
   _Static_assert(sizeof names / sizeof *names == GHCLI_PHASE_COUNT, "a name each");
   return (unsigned)phase < GHCLI_PHASE_COUNT ? names[phase] : "unknown";
 }
@@ -196,13 +200,17 @@ static void finish(GHCLI_Request * r, GHCLI_Result result, GHCLI_Cause cause,
   (void)GCU_MUTEX_LOCK(r->lock);
   r->over = 1;
   (void)GCU_MUTEX_UNLOCK(r->lock);
+  if (r->conn != NULL) {
+    ghcli_tls_report(r->conn, &r->tls);
+  }
   const GHCLI_End end = {.result = result,
       .cause = cause,
       .phase = r->phase,
       .processed = processed,
       .setting = setting,
       .code = code,
-      .dial = r->report};
+      .dial = r->report,
+      .tls = r->tls};
   if (heard(r)) {
     r->handler.on_end(r->user, r, &end);
   }
@@ -380,9 +388,9 @@ static void step(GHCLI_Request * r) {
 // ---- The timer ----------------------------------------------------------------------------
 
 static void arm(GHCLI_Request * r) {
-  // Until the connection is there its time is the dial's.
+  // Until there is a connection the whole time is the dial's to keep.
   uint64_t at = r->engine ? ghcli_engine_next_deadline(r->engine) : GHCLI_NO_DEADLINE;
-  if (r->engine != NULL && r->total_at < at) {
+  if (r->conn != NULL && r->total_at < at) {
     at = r->total_at;
   }
   if (gcu_loop_op_is_pending(&r->timer)) {
@@ -483,11 +491,17 @@ static void on_timer(GCU_Loop_Op * op, void * user) {
 
 // ---- The connection's callbacks ----------------------------------------------------------------
 
+static void take_conn(GHCLI_Request * r, GNIO_Conn * conn) {
+  if (r->conn == NULL && !r->conn_over) {
+    ref(r);
+    r->conn = conn;
+  }
+}
+
 static void on_open(GNIO_Conn * conn, void * ctx) {
   GHCLI_Request * r = ctx;
   enter(r);
-  ref(r);
-  r->conn = conn;
+  take_conn(r, conn);
   const uint64_t now = ghcli_now_ms();
   GHCLI_Result made = ghcli_engine_create(ghcli_engine_h1_ops(), NULL,
       &r->client->limits, &r->timeouts, r->client->alloc, now, &r->engine);
@@ -558,14 +572,49 @@ static void on_drain(GNIO_Conn * conn, void * ctx) {
   leave(r);
 }
 
+// A server may give a session at any time, so one that comes after the response is kept
+// too.
+static void on_tls_session(GNIO_Conn * conn, void * ctx, GNIO_TlsSession * session) {
+  (void)conn;
+  GHCLI_Request * r = ctx;
+  GHCLI_Sessions * all = ghcli_tls_sessions(r->client->tls);
+  if (all == NULL) {
+    gnio_tls_session_release(session);
+  } else {
+    ghcli_sessions_put(all, r->endpoint, r->url, session);
+  }
+}
+
+// Whatever failed may have been a session's doing, so the next connection has none.
+static void fail_tls(GHCLI_Request * r) {
+  GHCLI_Sessions * all = ghcli_tls_sessions(r->client->tls);
+  if (all != NULL) {
+    ghcli_sessions_forget(all, r->endpoint, r->url);
+  }
+  const GHCLI_Cause cause = ghcli_tls_cause(r->tls.failure);
+  ghcli_request_fail(r,
+      cause == GHCLI_CAUSE_MEMORY        ? GHCLI_ERR_OOM
+          : cause == GHCLI_CAUSE_INTERNAL ? GHCLI_ERR_INTERNAL
+          : cause == GHCLI_CAUSE_TLS      ? GHCLI_ERR_IO
+                                          : GHCLI_ERR_REFUSED,
+      cause, NULL);
+}
+
 static void on_conn_end(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
   GHCLI_Request * r = ctx;
   enter(r);
+  const int taken = r->conn != NULL;
+  ghcli_tls_report(conn, &r->tls);
   r->conn = NULL;
+  r->conn_over = 1;
   uncount_connection(r);
   if (!r->ended) {
     if (reason == GNIO_END_OOM) {
       ghcli_request_fail(r, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);
+    } else if (reason == GNIO_END_HANDSHAKE_DEADLINE) {
+      ghcli_request_fail(r, GHCLI_ERR_IO, GHCLI_CAUSE_TIMEOUT, "handshake_ms");
+    } else if (reason == GNIO_END_TLS_FAILED || r->engine == NULL) {
+      fail_tls(r);
     } else if (r->eof == EOF_NONE) {
       r->eof = EOF_CUT;
     }
@@ -573,7 +622,9 @@ static void on_conn_end(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
   leave(r);
   // The dial's caller owns it. It is freed when the call into it returns.
   gnio_conn_destroy(conn);
-  unref(r);
+  if (taken) {
+    unref(r);
+  }
 }
 
 // ---- Dialing --------------------------------------------------------------------------------------
@@ -606,11 +657,14 @@ static void fail_dial(GHCLI_Request * r, GNIO_Result result, GNIO_DialFailure fa
 static void on_dialed(void * user, GNIO_Dial * dial, GNIO_Result result,
     GNIO_Conn * conn, const GNIO_DialReport * report) {
   (void)dial;
-  (void)conn;
   GHCLI_Request * r = user;
   enter(r);
   r->dial = NULL;
   r->report = *report;
+  if (result == GNIO_OK && !r->conn_over && r->conn == NULL) {
+    r->phase = GHCLI_PHASE_SECURING; // on_open comes after the handshake
+    take_conn(r, conn);
+  }
   uncount_connection(r);
   if (result != GNIO_OK) {
     fail_dial(r, result, report->failure);
@@ -659,6 +713,27 @@ static GNIO_Result dial_url(GHCLI_Request * r, const GNIO_DialOptions * o) {
       : GNIO_ERR_INTERNAL;
 }
 
+// The endpoint, the name to check the certificate against, and a session to resume,
+// which the caller releases.
+static GNIO_TlsSession * secure(GHCLI_Request * r, GNIO_DialOptions * o) {
+  const GHCLI_Url * u = r->url;
+  GHCLI_Tls * tls = r->client->tls;
+  GHCLI_Sessions * all = ghcli_tls_sessions(tls);
+  r->endpoint = ghcli_tls_choose(tls, u);
+  o->tls = ghcli_tls_endpoint(tls, r->endpoint);
+  // Given even where a name is dialed: `localhost` is dialed by its addresses.
+  o->tls_host = u->host;
+  o->tls_host_len = u->host_len;
+  if (u->host_kind == GHCLI_HOST_NAME && u->host_len > 1 &&
+      u->host[u->host_len - 1] == '.') {
+    o->tls_host_len--; // RFC 6066 section 3: without the root's dot
+  }
+  o->session = all == NULL ? NULL
+                           : ghcli_sessions_take(all, r->endpoint, u,
+                                 gnio_clock_unix_s(gnio_clock_system()));
+  return o->session;
+}
+
 static void begin(GHCLI_Request * r) {
   GHCLI_Client * c = r->client;
   r->begun = 1;
@@ -681,13 +756,17 @@ static void begin(GHCLI_Request * r) {
   o.handler.on_read_eof = on_read_eof;
   o.handler.on_drain = on_drain;
   o.handler.on_end = on_conn_end;
+  o.handler.on_tls_session = on_tls_session;
   o.ctx = r;
   o.on_dialed = on_dialed;
   o.user = r;
   o.address_rule = r->ruled ? &r->rule : NULL;
   o.dial_ms = total < r->timeouts.connect_ms ? total : r->timeouts.connect_ms;
+  GNIO_TlsSession * session =
+      r->url->scheme == GHCLI_SCHEME_HTTPS ? secure(r, &o) : NULL;
   ref(r);
   const GNIO_Result dialed = dial_url(r, &o);
+  gnio_tls_session_release(session);
   if (dialed == GNIO_OK) {
     return;
   }
@@ -927,7 +1006,7 @@ static void fill(GHCLI_Request * r, const GHCLI_RequestOptions * o, Block * b) {
   const char * method = o->method ? o->method : "GET";
   q->method_len = strlen(method);
   q->method = put(b, method, q->method_len);
-  q->scheme = "http";
+  q->scheme = r->url->scheme == GHCLI_SCHEME_HTTPS ? "https" : "http";
   size_t host = 0;
   (void)ghcli_url_write_host(r->url, NULL, 0, &host);
   char * authority = (char *)(uintptr_t)put(b, "", 0);
@@ -1012,7 +1091,7 @@ GHCLI_Result ghcli_request_create(GHCLI_Client * client,
   if (client == NULL || out_request == NULL || !options_are_whole(options)) {
     return GHCLI_ERR_INVALID;
   }
-  if (options->url->scheme != GHCLI_SCHEME_HTTP) {
+  if (options->url->scheme != GHCLI_SCHEME_HTTP && client->tls == NULL) {
     return GHCLI_ERR_UNSUPPORTED;
   }
   GHCLI_Timeouts timeouts = client->timeouts;

@@ -35,6 +35,7 @@
 #include <ghoti.io/http-client/core.h>
 #include <ghoti.io/http-client/limits.h>
 #include <ghoti.io/http-client/request.h>
+#include <ghoti.io/http-client/tls.h>
 #include <ghoti.io/http-client/url.h>
 
 #include <ghoti.io/net/address.h>
@@ -80,6 +81,7 @@ typedef struct GHCLI_ClientConfig {
   /** Looks names up; NULL for the system's. Borrowed for the client's life, and
    *  called on every loop that requests are started on. */
   const GNIO_Resolver * resolver;
+  GHCLI_TlsSettings tls; ///< How `https:` origins are trusted (tls.h).
 } GHCLI_ClientConfig;
 
 /** @brief Set every field of @p config to its default; NULL does nothing. */
@@ -90,18 +92,22 @@ GHCLI_API void ghcli_client_config_default(GHCLI_ClientConfig * config);
  *
  * @param config The settings; NULL for the defaults.
  * @param out_client Receives the client; destroy it with ghcli_client_destroy().
- * @return ::GHCLI_OK; ::GHCLI_ERR_INVALID for settings that ghcli_limits_validate() or
- *         ghcli_timeouts_validate() refuses, or a `user_agent` that is no field value;
- *         ::GHCLI_ERR_OOM.
+ * @param out_problem Receives what was wrong with the settings, a static string: the
+ *        field of ::GHCLI_Limits or ::GHCLI_Timeouts, or a sentence; NULL when that is
+ *        not why. May be NULL.
+ * @return ::GHCLI_OK; ::GHCLI_ERR_INVALID for settings that cannot be used;
+ *         ::GHCLI_ERR_IO when the system's trusted roots are wanted and none could be
+ *         read; ::GHCLI_ERR_OOM.
  */
-GHCLI_API GHCLI_Result ghcli_client_create(
-    const GHCLI_ClientConfig * config, GHCLI_Client ** out_client);
+GHCLI_API GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
+    GHCLI_Client ** out_client, const char ** out_problem);
 
 /**
  * @brief Destroy a client that nothing uses any more.
  *
  * Release every request and run their loops first. A connection or a lookup that is
- * being given up holds the client a little longer than its request.
+ * being given up holds the client a little longer than its request, and one whose TLS
+ * failed for up to two seconds, while the server is told why.
  *
  * @param client The client; NULL does nothing. No request is made with it from the
  *        first call on.

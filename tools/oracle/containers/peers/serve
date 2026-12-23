@@ -1,11 +1,18 @@
 #!/bin/sh
-# Start the three servers on 127.0.0.1, at the ports NGINX_PORT, APACHE_PORT and GO_PORT,
-# and stay until told to stop. With --versions, print what each says it is instead.
+# Start nginx, Apache httpd and the Go server on 127.0.0.1, at the ports NGINX_PORT,
+# APACHE_PORT and GO_PORT, and a TLS server for each word of TLS_SERVERS, and stay until told
+# to stop. With --versions, print what each says it is instead.
+#
+# A word is PROGRAM/CERTIFICATE[+12][+asks]:PORT. PROGRAM is openssl or gnutls, CERTIFICATE a
+# name in /certs (tests/data/tls), +12 speaks TLS 1.2 only, and +asks requires a certificate of
+# the client that /certs/root.der vouches for. gnutls-serv listens on every address.
 set -eu
 if [ "${1:-}" = --versions ]; then
   printf 'nginx\t%s\n' "$(dpkg-query -W -f '${Version}' nginx)"
   printf 'apache2\t%s\n' "$(dpkg-query -W -f '${Version}' apache2)"
   printf 'go\t%s\n' "$(goserver --version)"
+  printf 'openssl\t%s\n' "$(dpkg-query -W -f '${Version}' openssl)"
+  printf 'gnutls-bin\t%s\n' "$(dpkg-query -W -f '${Version}' gnutls-bin)"
   exit 0
 fi
 W=/tmp/peers
@@ -70,5 +77,34 @@ APACHE
 nginx -c $W/nginx.conf &
 apache2 -f $W/apache.conf -DFOREGROUND &
 goserver "$GO_PORT" &
+openssl x509 -inform der -in /certs/root.der -out $W/root.pem
+for one in $TLS_SERVERS; do
+  port=${one##*:}
+  what=${one%:*}
+  what=${what#*/}
+  cert=${what%%+*}
+  set --
+  case $one in
+    openssl/*)
+      case $what in *+12*) set -- -tls1_2 ;; esac
+      case $what in
+        *+asks*) set -- "$@" -Verify 1 -verify_return_error -CAfile $W/root.pem ;;
+      esac
+      (cd $W/files && exec openssl s_server -accept "127.0.0.1:$port" -quiet -WWW \
+        -alpn http/1.1 -certform DER -cert "/certs/$cert.der" \
+        -keyform DER -key "/certs/$cert.pkcs8" "$@" < /dev/null) &
+      ;;
+    gnutls/*)
+      case $what in *+12*) set -- --priority NORMAL:-VERS-TLS1.3 ;; esac
+      case $what in
+        *+asks*) set -- "$@" -r --verify-client-cert --x509cafile /certs/root.der ;;
+        *) set -- "$@" -a ;;
+      esac
+      gnutls-serv --quiet --http --port "$port" --alpn http/1.1 --x509fmtder \
+        --x509certfile "/certs/$cert.der" --x509keyfile "/certs/$cert.pkcs8" "$@" \
+        < /dev/null &
+      ;;
+  esac
+done
 trap 'exit 0' TERM INT
 wait

@@ -23,7 +23,7 @@
  *
  * Fetch a URL and write its content to standard output:
  *
- *     get http://example.com/
+ *     get https://example.com/
  *
  * It takes public addresses only, as a program does that is given URLs by others;
  * `--anywhere` lifts that, for a server on this machine.
@@ -81,11 +81,13 @@ int main(int argc, char ** argv) {
   static const GNIO_AddressRule public_only = {0};
   config.address_rule = anywhere ? NULL : &public_only;
   GHCLI_Client * client = NULL;
+  const char * problem = NULL;
   GCU_Loop * loop = NULL;
   Outcome outcome = {0, 0};
   if (gcu_loop_create(&loop, NULL) != GCU_LOOP_OK ||
-      (r = ghcli_client_create(&config, &client)) != GHCLI_OK) {
-    fprintf(stderr, "get: could not start\n");
+      (r = ghcli_client_create(&config, &client, &problem)) != GHCLI_OK) {
+    fprintf(stderr, "get: could not start: %s\n",
+        problem != NULL ? problem : ghcli_result_string(r));
     outcome.failed = 1;
   } else {
     GHCLI_RequestOptions request;

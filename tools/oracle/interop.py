@@ -134,6 +134,45 @@ def wait_for(port, name):
     raise Failure("%s did not start" % name)
 
 
+PLAIN = ["nginx", "apache2", "go", "http-server"]
+# The TLS servers: serve's words, without the port.
+TLS = [p + "/" + c for p in ("openssl", "gnutls")
+       for c in ("server", "server+12", "server+asks", "server+12+asks", "other",
+                 "expired", "future", "stranger", "misused")]
+
+
+def tls_cases():
+    """The table of certificates, against each program."""
+    ca = ["--ca", "/certs/root.der"]
+    mine = ca + ["--cert", "/certs/client.der", "/certs/client.pkcs8"]
+    get = ["GET", "@/small.txt"]
+    good = {"status": "200", "cause": "none", "processed": "2"}
+    refused = {"status": "0", "phase": "securing", "processed": "0", "bytes": "0"}
+    out = []
+    for program in ("openssl", "gnutls"):
+        def add(kind, name, args, wanted):
+            out.append((program + "/" + kind, name, args, wanted))
+        add("server", "TLS 1.3", ca + get, dict(good, tls="0304", resumed="0"))
+        add("server", "TLS 1.3, resumed", ["--twice"] + ca + get,
+            dict(good, tls="0304", resumed="1"))
+        add("server+12", "TLS 1.2", ca + get, dict(good, tls="0303", resumed="0"))
+        add("server+12", "TLS 1.2, resumed", ["--twice"] + ca + get,
+            dict(good, tls="0303", resumed="1"))
+        for kind, version in (("server+asks", "0304"), ("server+12+asks", "0303")):
+            add(kind, "a certificate it asks for", mine + get,
+                dict(good, tls=version, shown="1"))
+            add(kind, "none for one that must have it", ca + get,
+                {"status": "0", "cause": "tls", "shown": "0"})
+        add("server", "an authority not trusted",
+            ["--ca", "/certs/other.der"] + get, dict(refused, cause="cert-issuer"))
+        for kind, cause in (("other", "cert-name"), ("expired", "cert-expired"),
+                            ("future", "cert-not-yet-valid"),
+                            ("stranger", "cert-issuer"), ("misused", "cert-invalid")):
+            add(kind, "a certificate that is " + cause, ca + get,
+                dict(refused, cause=cause))
+    return out
+
+
 def cases(big):
     """(peer, name, ask's arguments with @ for the server, what it must say)."""
     whole = {"cause": "none", "processed": "2"}
@@ -200,11 +239,12 @@ def cases(big):
     ]
 
 
-SAYS = {"nginx": "nginx/", "apache2": "Apache/", "go": "go1.", "http-server": ""}
+SAYS = {"nginx": "nginx/", "apache2": "Apache/", "go": "go1."}
 
 
-def ask(box, args, port):
-    args = [a.replace("@", "http://127.0.0.1:%d" % port, 1) if a.startswith("@") else a
+def ask(box, peer, args, port):
+    scheme = "https" if peer in TLS else "http"
+    args = [a.replace("@", "%s://127.0.0.1:%d" % (scheme, port), 1) if a.startswith("@") else a
             for a in args]
     out = run("exec", box, ARGS.ask, *args).decode()
     return dict(p.split("=", 1) for p in out.rstrip("\n").split("\t"))
@@ -222,24 +262,27 @@ def main():
                        *args).decode().strip()
             started.append(name)
             return name
-        ports = dict(zip(["nginx", "apache2", "go", "http-server"], free_ports(4)))
+        ports = dict(zip(PLAIN + TLS, free_ports(len(PLAIN + TLS))))
         servers = [start("-e", "NGINX_PORT=%d" % ports["nginx"],
                          "-e", "APACHE_PORT=%d" % ports["apache2"],
-                         "-e", "GO_PORT=%d" % ports["go"], image,
+                         "-e", "GO_PORT=%d" % ports["go"],
+                         "-e", "TLS_SERVERS=" + " ".join(
+                             "%s:%d" % (p, ports[p]) for p in TLS),
+                         "-v", ARGS.certs + ":/certs:ro", image,
                          "timeout", LIFETIME, "/usr/local/bin/serve")]
         mounts = [x for d in ARGS.mount for x in ("-v", (d if ":" in d else d + ":" + d) + ":ro")]
         servers.append(start(*mounts, BUILD_IMAGE, "timeout", LIFETIME, ARGS.echo,
                              "--port", str(ports["http-server"])))
-        box = start(*mounts, BUILD_IMAGE, "sleep", LIFETIME)
+        box = start(*mounts, "-v", ARGS.certs + ":/certs:ro", BUILD_IMAGE, "sleep", LIFETIME)
         for name, port in ports.items():
             wait_for(port, name)
-        table = cases(big)
+        table = cases(big) + tls_cases()
         for peer, name, args, wanted in table:
             done += 1
-            got = ask(box, args, ports[peer])
+            got = ask(box, peer, args, ports[peer])
             wrong = ["%s is %r, not %r" % (k, got.get(k), v)
                      for k, v in wanted.items() if got.get(k) != v]
-            if not got["server"].startswith(SAYS[peer]):
+            if not got["server"].startswith(SAYS.get(peer, "")):
                 wrong.append("server is %r" % got["server"])
             failed += bool(wrong)
             print("interop: %s: %s: %s" % (
@@ -249,7 +292,7 @@ def main():
             started.remove(c)
         for peer in ports:
             args = next(a for p, _, a, _ in table if p == peer)
-            got = ask(box, args, ports[peer])
+            got = ask(box, peer, args, ports[peer])
             done += 1
             if got["cause"] != "connect":
                 failed += 1
@@ -266,6 +309,8 @@ if __name__ == "__main__":
     P.add_argument("--ask", required=True)
     P.add_argument("--echo", required=True)
     P.add_argument("--mount", action="append", default=[])
+    P.add_argument("--certs", default=str(HERE.parent.parent / "tests/data/tls"),
+                   help="tests/data/tls, as the container engine sees it")
     ARGS = P.parse_args()
     try:
         sys.exit(main())

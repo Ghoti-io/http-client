@@ -40,6 +40,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "tls.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -56,6 +58,7 @@ struct GHCLI_Client {
   void * allow_user;
   char * user_agent;             ///< From `alloc`; empty for none.
   GNIO_Dialer * dialer;          ///< NULL once it is being destroyed.
+  GHCLI_Tls * tls;               ///< NULL without TLS.
   GCU_Atomic_Size request_count; ///< Requests not yet freed.
   GCU_Atomic_Size connections;   ///< Dials and connections.
 };

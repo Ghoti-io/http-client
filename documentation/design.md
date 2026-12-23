@@ -83,14 +83,12 @@ several clients exist.
 - `cutil`, for the allocator, the event loop, sockets and locks.
 - `unicode`, for the ASCII form of a host.
 - `http`, for the HTTP codecs.
-- `net`, for dialing, connections, the memory budget and fibers. It brings `tls`,
-  `certificate` and `security` with it.
-
-A library is declared as a dependency only once code here calls into it, so each of
-these is added by the commit that first does:
-
-- `tls`, for TLS on the connections it opens.
+- `net`, for dialing, connections, the memory budget and fibers.
+- `tls` and `certificate`, for the settings of TLS, the trusted roots and the client's
+  own certificates.
 - `certificate-fetch`, for the evidence that a server's certificate is revoked.
+
+A library is declared as a dependency only once code here calls into it.
 
 `make check-edges` enforces the declared list: an `#include` of another
 Ghoti.io library, or a `NEEDED` entry for one, that is not declared fails the
@@ -113,8 +111,8 @@ build.
 - URLs, `GHCLI_Url` (*URLs*, below).
 - The interface of the protocol engines, internal (*Engines*, below), and the HTTP/1.1
   engine (*HTTP/1.1*).
-- The client, `GHCLI_Client`, and requests over HTTP/1.1 without TLS (*Requests*,
-  below), one connection for each. `ghcli_fetch()` collects a small response, and
+- The client, `GHCLI_Client`, and requests over HTTP/1.1 (*Requests*, below),
+  in the clear or over TLS (*TLS*), one connection for each. `ghcli_fetch()` collects a small response, and
   `fiber.h` has calls that wait. `examples/get.c` uses it.
 - Unit tests of all of the above; fuzz harnesses for the URL reader,
   `tests/fuzz/fuzz_url.cpp`, and the HTTP/1.1 engine, `tests/fuzz/fuzz_h1_client.cpp`; and the gates `make test` runs.
@@ -347,6 +345,58 @@ say where a name leads.
 
 What this does not see: an address behind a NAT64 prefix of the network's own, which nothing
 in the address tells apart from any other.
+
+## TLS
+
+`https:` is HTTP/1.1 over TLS 1.3 or 1.2, with `http/1.1` offered in ALPN. The settings are
+`GHCLI_TlsSettings`, in `tls.h`.
+
+**No setting skips a check.** Such a setting is found, copied and shipped. A program that
+talks to a server under a private authority, or a test to its own, trusts that authority's
+root and has every check. The server is checked against the host in the URL (RFC 9110 section
+4.3.4), `localhost` and addresses included.
+
+**The system's roots are the default**, and are read once, when the client is made. A system
+without any that can be read fails the making of the client, with a sentence that says so,
+rather than every request later. A client without TLS (`GHCLI_TLS_NONE`) needs none, and
+refuses `https:` when the request is made. The roots come from the application's allocator and
+not from the client's budget, since how many there are is not a request's doing.
+
+**Each failure of a certificate has its own cause**: the wrong name, expired, not yet valid,
+no trusted issuer, revoked, not checked, invalid, or refused by the application's own check
+(`peer_policy`, which runs last and can only refuse). Anything else is `tls`, and
+`GHCLI_End.tls` has the failure, the alert sent and the alert received. A failed handshake
+means that nothing of the request was sent (`GHCLI_PROCESSED_NO`). A TLS 1.3 server refuses a
+client's certificate after the client believes the handshake is over, so that failure can come
+once the request has gone, and is then `GHCLI_PROCESSED_MAYBE`.
+
+**A certificate of the client's is for a host and a port**, or for the names one label below
+one, and there is no way to say every server: each server that asks for a certificate learns
+who is asking. An endpoint of `net` is made for each identity, and one for none, so neither a
+certificate nor a session made with it can reach another origin's connection. A server may ask
+after it has seen the request, which HTTP/1.1 has room for (RFC 9846 section 4.7.2) and HTTP/2
+does not (RFC 9113 section 9.2.3).
+
+**Sessions** are kept in memory to resume with: two for an origin and identity, and
+`max_sessions` in all, the oldest dropped first. A TLS 1.3 ticket is used once, so that two
+connections cannot be linked by it (RFC 9846 appendix C.4); a TLS 1.2 session serves again. A
+resumed handshake checks no certificate, so `net` ties a session to the settings it was made
+under, and here a failure of TLS forgets those of its origin. They are never written out.
+
+**Revocation.** What a server staples is asked for and checked, and a certificate shown to be
+revoked is refused. What nothing says anything about is accepted by default, as browsers do,
+and reported in `GHCLI_End.tls.revocation`; `GTLS_REVOCATION_HARD` refuses it. Fetching what
+is missing is off by default, because it tells the certificate's authority who visits what,
+and the handshake waits for it. The fetched URLs come from the server's certificate, so they
+may go to public addresses only, whatever the client's own rule is. The answers are kept for
+the client's other connections. The time of a fetch has to be below the handshake's, which goes
+on meanwhile, or the handshake would always end first.
+
+**The versions, suites and groups** are `tls`'s defaults, with TLS 1.2 allowed.
+`ghcli_tls_nist_preset()` sets what NIST SP 800-52 Rev. 2 recommends.
+
+**After a failure of TLS** the socket stays for up to two seconds, so that the server can read
+the alert, and `ghcli_client_destroy()` refuses until it has gone.
 
 ## Conventions the code will follow
 

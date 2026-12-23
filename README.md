@@ -2,15 +2,12 @@
 
 Make HTTP requests from a C program, on an event loop.
 
-**It speaks HTTP/1.1 without TLS so far**, so it cannot fetch an `https:` URL yet.
-It is written in C17,
-works from C++, and is part of the
+It speaks HTTP/1.1, with or without TLS. It is written in C17, works from C++, and is part of the
 [Ghoti.io suite](https://github.com/Ghoti-io/suite).
 
 ## What's planned
 
-- TLS, HTTP/2 and WebSocket.
-- Checking whether a server's certificate has been revoked.
+- HTTP/2 and WebSocket.
 - Proxies and reusing connections.
 
 It is built on [HTTP](https://github.com/Ghoti-io/http),
@@ -34,6 +31,10 @@ The library has not had its first release, so all of this can still change.
 - Rules for where requests may go. **If other people choose the URLs you fetch, set
   one**: `address_rule` in the client's settings. Without it such a URL can reach your own
   machine and network.
+- `https:` URLs, checked against your system's trusted roots or a set of your own, with
+  certificates of your own for the servers that ask, and an optional check for revoked
+  certificates, in [`tls.h`](include/ghoti.io/http-client/tls.h). There is no way to turn
+  the checks off: to reach a server under a private authority, trust that authority.
 - The version: `ghcli_version_string()` and `ghcli_version_number()` in
   [`http-client.h`](include/ghoti.io/http-client/http-client.h).
 - Result codes and their text: `ghcli_result_string()` in
@@ -55,15 +56,18 @@ cc -o get examples/get.c $(pkg-config --cflags --libs ghoti.io-http-client-0)
 ```
 
 ```bash
-./get http://example.com/
+./get https://example.com/
 ```
 
 ## Working on HTTP Client
 
 It needs [CUtil](https://github.com/Ghoti-io/cutil),
 [Unicode](https://github.com/Ghoti-io/unicode),
-[HTTP](https://github.com/Ghoti-io/http) and
-[Net](https://github.com/Ghoti-io/net), which the suite installs for you. The tests need
+[Certificate](https://github.com/Ghoti-io/certificate),
+[TLS](https://github.com/Ghoti-io/tls),
+[HTTP](https://github.com/Ghoti-io/http),
+[Net](https://github.com/Ghoti-io/net) and
+[Certificate Fetch](https://github.com/Ghoti-io/certificate-fetch), which the suite installs for you. The tests need
 [GoogleTest](https://github.com/google/googletest). From the directory that
 holds `suite/` and `libs/`, after a local install:
 
