@@ -32,6 +32,7 @@
 
 #include <ghoti.io/cutil/allocator.h>
 #include <ghoti.io/cutil/socket.h>
+#include <ghoti.io/unicode/idna.h>
 
 #include <string.h>
 
@@ -221,13 +222,35 @@ static GHCLI_Result read_address(Authority * out, GHCLI_HostKind kind) {
   return GHCLI_OK;
 }
 
+static int is_ascii(Text t) {
+  for (size_t i = 0; i < t.n; i++) {
+    if ((unsigned char)t.s[i] >= 0x80) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static GHCLI_Result read_name(Text host, Authority * out) {
+  char ascii[HOST_ROOM];
+  if (!is_ascii(host)) {
+    // The checks left out are those that names in ASCII are not held to, or
+    // that are made below for both. They have to follow the conversion: a
+    // character can turn into a slash, or a name into an address.
+    if (guni_idna_to_ascii(host.s, host.n,
+            GUNI_IDNA_ANY_HYPHENS | GUNI_IDNA_ANY_ASCII |
+                GUNI_IDNA_ANY_LENGTH,
+            NULL, ascii, sizeof ascii, &host.n) != GUNI_OK) {
+      return GHCLI_ERR_INVALID;
+    }
+    host.s = ascii;
+  }
+  if (host.n == 0) {
+    return GHCLI_ERR_INVALID;
+  }
   size_t label = 0;
   for (size_t i = 0; i < host.n; i++) {
     const char c = host.s[i];
-    if ((unsigned char)c >= 0x80) {
-      return GHCLI_ERR_UNSUPPORTED;
-    }
     if (c == '.') {
       if (label == 0) {
         return GHCLI_ERR_INVALID;
@@ -283,9 +306,6 @@ static GHCLI_Result read_authority(
     host = take(&text, find(text, ":"));
     // User information has an "@" after it, here or after the ":" below, and
     // neither place allows one.
-    if (host.n == 0) {
-      return GHCLI_ERR_INVALID;
-    }
     const GHCLI_Result r = read_name(host, out);
     if (r != GHCLI_OK) {
       return r;

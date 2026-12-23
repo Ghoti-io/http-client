@@ -14,13 +14,12 @@ PROJECT := http-client
 # Planned:
 #   tls - TLS on the connections it opens.
 #   net - dialing, connections and deadlines.
-#   http - the HTTP codecs.
 #   certificate-fetch - the evidence that a server's certificate is revoked.
-DEPS := cutil
+DEPS := cutil unicode http
 
 # The Ghoti libraries this one may include or link (check-edges): exactly DEPS,
 # so an edge is allowed only once the suite manifest declares it.
-EDGES_ALLOWED := cutil
+EDGES_ALLOWED := cutil|unicode|http
 
 BUILD ?= release
 # The build as given (release or debug), before the platform is prefixed to it
@@ -279,7 +278,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 #
 # coverage clears this: --coverage links the gcov runtime, whose mangle_path
 # check-symbols is right to reject in a shipping library.
-TEST_GATES ?= check-symbols check-aliasing check-stamps check-edges check-harden examples check-sanitizer-build \
+TEST_GATES ?= check-specs check-symbols check-aliasing check-stamps check-edges check-harden examples check-sanitizer-build \
 	fuzz-replay check-fuzz-ub check-defects-selftest check-defects
 # Gates of that list to leave out of one run (SKIP_GATES=check-defects).
 SKIP_GATES ?=
@@ -398,7 +397,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
-.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-harden
+.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-harden check-specs
 .PHONY: libver-gen
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -481,6 +480,44 @@ check-edges: $(APP_DIR)/$(TARGET) ## Fail on an #include or NEEDED edge outside 
 # destination here it can also prove that the copy fits, so it leaves the check
 # out. The flag is held by the code comparison.
 HARDEN_DIR := $(BUILD_DIR)/harden
+# The pins checked against a copy of the texts, and then against the same copy
+# with one byte changed, which must fail: a check never seen to fail would
+# pass a corrupted mirror as readily as a good one.
+SPECS_CHECK_DIR := $(BUILD_DIR)/specs-check
+#
+# The texts are the ones tools/specs/fetch.sh leaves in .specs/, or a copy that
+# $GHCLI_SPECS_FROM names. Without either this fails: a check that passes over
+# nothing reads as one that passed. GHCLI_SPECS_SKIP=1 leaves it out on purpose,
+# and it says so. tools/specs/SOURCES has the publishers' own URLs; the hash is
+# what is trusted, so any copy will do.
+check-specs: ## Check the cited texts (.specs, or a copy) against tools/specs/SHA256SUMS
+	@from="$${GHCLI_SPECS_FROM:-.specs}"; \
+	if [ ! -d "$$from" ] && [ "$${GHCLI_SPECS_SKIP:-}" = 1 ]; then \
+		printf 'check-specs: NOT RUN: there is no %s, and GHCLI_SPECS_SKIP=1\n' "$$from"; exit 0; \
+	fi; \
+	if [ ! -d "$$from" ]; then \
+		printf 'check-specs: there is no %s. tools/specs/fetch.sh fetches the texts, GHCLI_SPECS_FROM names a copy, and GHCLI_SPECS_SKIP=1 leaves this check out\n' "$$from" >&2; \
+		exit 1; \
+	fi; \
+	tools/specs/fetch.sh --check "$$from" || exit 1; \
+	rm -rf $(SPECS_CHECK_DIR) && mkdir -p $(SPECS_CHECK_DIR) && \
+	cp -R "$$from/." $(SPECS_CHECK_DIR)/ && \
+	victim=$$(cd $(SPECS_CHECK_DIR) && find . -type f | LC_ALL=C sort | head -n 1) && \
+	printf 'X' | dd of="$(SPECS_CHECK_DIR)/$$victim" bs=1 count=1 conv=notrunc 2>/dev/null || exit 1; \
+	if tools/specs/fetch.sh --check $(SPECS_CHECK_DIR) >/dev/null 2>&1; then \
+		printf 'check-specs: a copy with %s changed passed, so this check cannot fail\n' "$$victim" >&2; \
+		exit 1; \
+	fi; \
+	rm -rf $(SPECS_CHECK_DIR) && mkdir -p $(SPECS_CHECK_DIR) && \
+	cp -R "$$from/." $(SPECS_CHECK_DIR)/ && \
+	printf 'unlisted\n' > $(SPECS_CHECK_DIR)/rfc/unlisted.txt || exit 1; \
+	if tools/specs/fetch.sh --check $(SPECS_CHECK_DIR) >/dev/null 2>&1; then \
+		printf 'check-specs: a copy with a file the pins do not list passed, so this check cannot fail\n' >&2; \
+		exit 1; \
+	fi; \
+	rm -rf $(SPECS_CHECK_DIR); \
+	printf 'check-specs: %s hashes as pinned, a changed byte in %s is refused, and so is a file the pins do not list\n' "$$from" "$$victim"
+
 check-harden: ## Fail if the library was not built and linked with the hardening flags
 check-harden: $(APP_DIR)/$(TARGET)
 	@if [ -n '$(call ghcli_flag_ok,-fghcli-not-a-real-flag)' ]; then \

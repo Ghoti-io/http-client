@@ -569,16 +569,34 @@ plant url-name-unbounded src/url/url.c testUrl \
     '  if (host.n - dot > NAME_MAX_OCTETS) {' \
     '  if (host.n > NAME_MAX_OCTETS + 1 + 0 * dot) {'
 
-# A name that is not ASCII passed on.
-plant url-host-not-ascii src/url/url.c testUrl \
-  'Url.HostNames @ url-host-ascii' \
-    '      return GHCLI_ERR_UNSUPPORTED;
-    }
-    if (c ==' \
-    '      label++;
-      continue;
-    }
-    if (c =='
+# A host in Unicode refused.
+plant url-host-unicode src/url/url.c testUrl \
+  'Url.HostsInUnicode @ url-host-unicode' \
+    '  if (!is_ascii(host)) {' \
+    '  if (!is_ascii(host) && host.n == 0) {'
+
+# What the conversion gave taken as a name without looking at it.
+plant url-host-unicode-trusted src/url/url.c testUrl \
+  'Url.HostsInUnicode @ url-host-unicode-rules' \
+    '    if (!is_alpha(c) && !is_digit(c) && c != '\'-\'' && c != '\'_\'') {' \
+    '    if (host.s != ascii && !is_alpha(c) && !is_digit(c) && c != '\'-\'' &&
+        c != '\'_\'') {'
+
+# A name in Unicode held to rules that one in ASCII is not held to.
+plant url-host-unicode-hyphens src/url/url.c testUrl \
+  'Url.HostsInUnicode @ url-host-unicode-hyphens' \
+    '            GUNI_IDNA_ANY_HYPHENS | GUNI_IDNA_ANY_ASCII |' \
+    '            GUNI_IDNA_ANY_ASCII |'
+
+plant url-host-unicode-underscore src/url/url.c testUrl \
+  'Url.HostsInUnicode @ url-host-unicode-underscore' \
+    '            GUNI_IDNA_ANY_HYPHENS | GUNI_IDNA_ANY_ASCII |' \
+    '            GUNI_IDNA_ANY_HYPHENS |'
+
+plant url-host-unicode-dot src/url/url.c testUrl \
+  'Url.HostsInUnicode @ url-host-unicode-dot' \
+    '                GUNI_IDNA_ANY_LENGTH,' \
+    '                0,'
 
 # The case of a host kept.
 plant url-host-case src/url/url.c testUrl \
@@ -758,6 +776,154 @@ plant url-refused-leaks src/url/url.c testUrl \
     'invalid:
   ghcli_url_free(u);' \
     'invalid:'
+
+# ---- What the engines share ------------------------------------------------------
+
+plant engine-target-unchecked src/engine/engine.c testEngine \
+  'EngineTest.ARequestThatCouldNotBeWrittenAsMeantIsRefused @ engine-request' \
+    '      !is_visible(q->target, q->target_len) ||' \
+    '      q->target_len == 0 ||'
+
+# A line break in a field.
+plant engine-field-split src/engine/engine.c testEngine \
+  'EngineTest.AFieldThatSplitsTheHeadOrIsTheLibrarysIsRefused @ engine-field-split' \
+    '    if (!ghttp_field_is_sendable(f->name, f->name_len, f->value, f->value_len) ||
+        is_owned(f)) {' \
+    '    if (f->name_len == 0 || is_owned(f)) {'
+
+# A Content-Length of the caller sent beside the one of the library.
+plant engine-field-owned src/engine/engine.c testEngine \
+  'EngineTest.AFieldThatSplitsTheHeadOrIsTheLibrarysIsRefused @ engine-field-owned' \
+    '  static const char * const owned[] = {"host", "content-length",' \
+    '  static const char * const owned[] = {"host",'
+
+plant engine-begin-left src/engine/engine.c testEngine \
+  'EngineTest.ABeginThatFailsReportsNothingAndLeavesTheStreamFree @ engine-begin-failed' \
+    '  if (r != GHCLI_OK) {
+    unlink_stream(e, s);' \
+    '  if (r != GHCLI_OK) {'
+
+plant engine-room-ignored src/engine/engine.c testEngine \
+  'EngineTest.NothingIsBegunWithoutRoomOrWhileDraining @ engine-room' \
+    '  if (ghcli_engine_room(e) == 0) {' \
+    '  if (e->draining) {'
+
+plant engine-drain-ignored src/engine/engine.c testEngine \
+  'EngineTest.NothingIsBegunWithoutRoomOrWhileDraining @ engine-drain' \
+    '  return e == NULL || e->draining ? 0 : e->ops->room(e);' \
+    '  return e == NULL ? 0 : e->ops->room(e);'
+
+# Content passed on before a head.
+plant engine-content-early src/engine/engine.c testEngine \
+  'EngineTest.AReportOutOfOrderEndsTheRequest @ engine-order' \
+    '  if (s->phase != GHCLI_ENGINE_PHASE_CONTENT) {
+    return out_of_order(s);
+  }
+  if (len == 0) {' \
+    '  if (len == 0) {'
+
+plant engine-end-headless src/engine/engine.c testEngine \
+  'EngineTest.AWholeResponseHasAHead @ engine-end-headless' \
+    '  if (told.result == GHCLI_OK && s->phase == GHCLI_ENGINE_PHASE_WAITING) {' \
+    '  if (told.result == GHCLI_OK && s->phase == GHCLI_ENGINE_PHASE_IDLE) {'
+
+# A request that was answered called safe to repeat.
+plant engine-processed-unsaid src/engine/engine.c testEngine \
+  'EngineTest.TheEndSaysWhetherTheServerActed @ engine-processed' \
+    '  if (s->phase != GHCLI_ENGINE_PHASE_WAITING) {
+    told.processed' \
+    '  if (told.result == GHCLI_OK) {
+    told.processed'
+
+# A canceled stream still called alive.
+plant engine-watch-unset src/engine/engine.c testEngine \
+  'EngineTest.ARequestCanBeCanceledInsideEachReport @ engine-watch' \
+    '  if (w->ended) {
+    return 0;
+  }' \
+    '  if (w->ended) {
+    return 1;
+  }'
+
+plant engine-reentered src/engine/engine.c testEngine \
+  'EngineTest.WhatRunsAnEngineCannotBeCalledFromAReport @ engine-busy' \
+    '  if (e == NULL || e->busy || !set_time(e, now_ms)) {' \
+    '  if (e == NULL || !set_time(e, now_ms)) {'
+
+# Requests in progress forgotten with the engine.
+plant engine-destroy-silent src/engine/engine.c testEngine \
+  'EngineTest.DestroyingAnEngineEndsWhatIsInProgress @ engine-destroy' \
+    '  while (e->streams != NULL) {
+    cancel_stream(e->streams);' \
+    '  while (e->streams != NULL) {
+    unlink_stream(e, e->streams);'
+
+plant engine-destroy-begins src/engine/engine.c testEngine \
+  'EngineTest.DestroyingAnEngineEndsWhatIsInProgress @ engine-destroy-begin' \
+    '  e->draining = 1;
+  while (' \
+    '  while ('
+
+plant engine-content-short src/engine/engine.c testEngine \
+  'EngineTest.ContentHasToAddUpToItsDeclaredLength @ engine-content-short' \
+    '      (end && ghttp_sent_length_end(&after) != GHTTP_OK)) {' \
+    '      (end && len > SIZE_MAX / 2)) {'
+
+plant engine-content-long src/engine/engine.c testEngine \
+  'EngineTest.ContentHasToAddUpToItsDeclaredLength @ engine-content-long' \
+    '  if (ghttp_sent_length_add(&after, len) != GHTTP_OK ||
+      (end' \
+    '  if ((ghttp_sent_length_add(&after, len) != GHTTP_OK && end) ||
+      (end'
+
+plant engine-room-unasked src/engine/engine.c testEngine \
+  'EngineTest.RoomIsReportedAfterASendThatTookLess @ engine-room-unasked' \
+    '  if (!s->short_taken || !s->sending) {' \
+    '  if (!s->sending) {'
+
+plant engine-room-repeated src/engine/engine.c testEngine \
+  'EngineTest.RoomIsReportedAfterASendThatTookLess @ engine-room-once' \
+    '  if (end && taken == len) {
+    s->sending = 0;' \
+    '  if (end && taken == len) {
+    s->short_taken = 1;'
+
+plant engine-overtaken src/engine/engine.c testEngine \
+  'EngineTest.AProtocolThatTakesMoreThanItWasGivenIsStopped @ engine-overtaken' \
+    '  if (ghttp_sent_length_add(&s->sent, taken) != GHTTP_OK || taken > len) {' \
+    '  if (ghttp_sent_length_add(&s->sent, taken) != GHTTP_OK) {'
+
+plant engine-trailers-after-length src/engine/engine.c testEngine \
+  'EngineTest.TrailersFollowOnlyStreamedContent @ engine-trailers-length' \
+    '  if (s == NULL || s->engine == NULL || !s->sending || !s->streamed ||' \
+    '  if (s == NULL || s->engine == NULL || !s->sending ||'
+
+plant engine-trailers-any-field src/engine/engine.c testEngine \
+  'EngineTest.TrailersFollowOnlyStreamedContent @ engine-trailers-field' \
+    '        !ghttp_field_may_be_trailer(f->name, f->name_len)) {' \
+    '        f->name_len == 0) {'
+
+plant engine-trailers-no-end src/engine/engine.c testEngine \
+  'EngineTest.TrailersFollowOnlyStreamedContent @ engine-trailers-end' \
+    '  if (unwatch(s, &w) && r == GHCLI_OK) {
+    s->sending = 0;' \
+    '  if (unwatch(s, &w) && r == GHCLI_OK) {
+    s->short_taken = 0;'
+
+plant engine-consume-unbounded src/engine/engine.c testEngine \
+  'EngineTest.NoMoreIsGivenBackThanWasReported @ engine-consume' \
+    '  if (s == NULL || s->engine == NULL || n > s->unread ||' \
+    '  if (s == NULL || s->engine == NULL ||'
+
+plant engine-clock-back src/engine/engine.c testEngine \
+  'EngineTest.TheClockDoesNotGoBack @ engine-clock' \
+    '  if (now_ms < e->now_ms) {' \
+    '  if (now_ms == 0) {'
+
+plant engine-output-unbounded src/engine/engine.c testEngine \
+  'EngineTest.TheRestIsPassedOn @ engine-output' \
+    '  if (n > waiting || !enter(e, now_ms)) {' \
+    '  if (!enter(e, now_ms)) {'
 
 # ---- Run what was queued above ---------------------------------------------------
 

@@ -60,8 +60,9 @@ cc -o version version.c $(pkg-config --cflags --libs ghoti.io-http-client-0)
 
 ## Working on HTTP Client
 
-For now it needs only [CUtil](https://github.com/Ghoti-io/cutil), which the
-suite installs for you. The tests need
+It needs [CUtil](https://github.com/Ghoti-io/cutil),
+[Unicode](https://github.com/Ghoti-io/unicode) and
+[HTTP](https://github.com/Ghoti-io/http), which the suite installs for you. The tests need
 [GoogleTest](https://github.com/google/googletest). From the directory that
 holds `suite/` and `libs/`, after a local install:
 

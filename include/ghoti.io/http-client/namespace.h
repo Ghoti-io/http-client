@@ -65,6 +65,32 @@
 #define ghcli_version_number GHOTIIO_HTTP_CLIENT(ghcli_version_number)
 #define ghcli_version_string GHOTIIO_HTTP_CLIENT(ghcli_version_string)
 
+/* Internal functions, which a static library shows. */
+#define ghcli_engine_begin GHOTIIO_HTTP_CLIENT(ghcli_engine_begin)
+#define ghcli_engine_cancel GHOTIIO_HTTP_CLIENT(ghcli_engine_cancel)
+#define ghcli_engine_closing GHOTIIO_HTTP_CLIENT(ghcli_engine_closing)
+#define ghcli_engine_consume GHOTIIO_HTTP_CLIENT(ghcli_engine_consume)
+#define ghcli_engine_create GHOTIIO_HTTP_CLIENT(ghcli_engine_create)
+#define ghcli_engine_destroy GHOTIIO_HTTP_CLIENT(ghcli_engine_destroy)
+#define ghcli_engine_drain GHOTIIO_HTTP_CLIENT(ghcli_engine_drain)
+#define ghcli_engine_eof GHOTIIO_HTTP_CLIENT(ghcli_engine_eof)
+#define ghcli_engine_feed GHOTIIO_HTTP_CLIENT(ghcli_engine_feed)
+#define ghcli_engine_next_deadline GHOTIIO_HTTP_CLIENT(ghcli_engine_next_deadline)
+#define ghcli_engine_output GHOTIIO_HTTP_CLIENT(ghcli_engine_output)
+#define ghcli_engine_output_consume GHOTIIO_HTTP_CLIENT(ghcli_engine_output_consume)
+#define ghcli_engine_report_content GHOTIIO_HTTP_CLIENT(ghcli_engine_report_content)
+#define ghcli_engine_report_end GHOTIIO_HTTP_CLIENT(ghcli_engine_report_end)
+#define ghcli_engine_report_head GHOTIIO_HTTP_CLIENT(ghcli_engine_report_head)
+#define ghcli_engine_report_interim GHOTIIO_HTTP_CLIENT(ghcli_engine_report_interim)
+#define ghcli_engine_report_room GHOTIIO_HTTP_CLIENT(ghcli_engine_report_room)
+#define ghcli_engine_report_trailers GHOTIIO_HTTP_CLIENT(ghcli_engine_report_trailers)
+#define ghcli_engine_reusable GHOTIIO_HTTP_CLIENT(ghcli_engine_reusable)
+#define ghcli_engine_room GHOTIIO_HTTP_CLIENT(ghcli_engine_room)
+#define ghcli_engine_send GHOTIIO_HTTP_CLIENT(ghcli_engine_send)
+#define ghcli_engine_send_trailers GHOTIIO_HTTP_CLIENT(ghcli_engine_send_trailers)
+#define ghcli_engine_tick GHOTIIO_HTTP_CLIENT(ghcli_engine_tick)
+#define ghcli_engine_wants_read GHOTIIO_HTTP_CLIENT(ghcli_engine_wants_read)
+
 /// @endcond
 
 #endif // GHOTI_IO_GHCLI_NAMESPACE_H

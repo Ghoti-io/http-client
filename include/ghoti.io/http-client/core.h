@@ -39,8 +39,7 @@ extern "C" {
  * Zero is success. ::GHCLI_RESULT_COUNT closes the enum so that a test can
  * check the string table is complete. This is the vocabulary the Ghoti.io
  * libraries share, in their order, so a value means the same thing in each of
- * them. No function of this library returns one yet, because none of them can
- * fail; a code this library comes to need is added before
+ * them. A code this library comes to need is added before
  * ::GHCLI_RESULT_COUNT, so the values here keep their numbers.
  */
 typedef enum {

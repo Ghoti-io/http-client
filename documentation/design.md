@@ -1,6 +1,6 @@
 # HTTP Client: design
 
-**Status:** design. *What exists*, *Settings* and *URLs* describe the code. The rest
+**Status:** design. *What exists*, *Settings*, *URLs* and *Engines* describe the code. The rest
 describes what is planned, and none of it is implemented yet.
 
 ## Purpose
@@ -40,13 +40,29 @@ into `net`'s resolver interface instead of being called by it. A runtime
 depends on its codec and on `net`, and never on another protocol's runtime
 except where its design says why.
 
+## Standards
+
+`tools/specs/SHA256SUMS` pins the texts this design and the code cite, and
+`tools/specs/SOURCES` says where each comes from. `tools/specs/fetch.sh` puts them
+in `.specs/`, which is not tracked. `make check-specs` compares that directory, or
+the copy `GHCLI_SPECS_FROM` names, with the pins, and fails when there is none;
+`GHCLI_SPECS_SKIP=1` leaves the check out and says so. A text is added with the code
+that first follows it.
+
+| Text | What it decides here |
+| --- | --- |
+| RFC 1035 | how long a host name and its labels can be |
+| RFC 3986 | how a URL is read, resolved and written |
+| RFC 9110, 9112, 9113 | HTTP, HTTP/1.1 and HTTP/2 |
+| UTS #46, revision 35 | the ASCII form of a host in Unicode |
+
 ## Scope
 
 - **Protocols.** The ones the suite's consumers need: HTTP/1.1, HTTP/2 and
   WebSocket, and HTTP/3 once a QUIC library exists.
 - **Revocation of a server's certificate.** The evidence is fetched by
   [certificate-fetch](https://github.com/Ghoti-io/certificate-fetch), which
-  `http-server` is to use as well. Neither runtime depends on the other.
+  `http-server` uses as well. Neither runtime depends on the other.
 - **Proxies and pooling.** SOCKS5 and HTTP CONNECT proxies and connection
   pooling come through `net`, which is planned to grow them with the first
   client that needs them.
@@ -90,6 +106,7 @@ build.
 - `GHCLI_Allocator`, cutil's `GCU_Allocator` under this library's name, and
   `ghcli_allocator_default`.
 - URLs, `GHCLI_Url` (*URLs*, below).
+- The interface of the protocol engines, internal (*Engines*, below).
 - Unit tests of all of the above; a fuzz harness for the URL reader,
   `tests/fuzz/fuzz_url.cpp`; and the gates `make test` runs.
 - The library is compiled and linked with the hardening flags the compiler has,
@@ -170,7 +187,39 @@ servers send them so.
 **An origin is scheme, host and port.** `example.com.` with its last dot is another
 host than `example.com`: the two can resolve differently.
 
-A host name that is not ASCII is `GHCLI_ERR_UNSUPPORTED` for now.
+**A host in Unicode becomes the name the DNS has for it**, by UTS #46 in its
+nontransitional form, as browsers do. The result then goes through the rules for a
+name in ASCII, because the conversion can make an octet that ends a host, and can
+make an address. Hyphens, `_` and a last dot are allowed as they are in ASCII names.
+A name that is already ASCII is not converted, so a name that resolves is never
+refused for a label that is not good Punycode.
+
+## Engines
+
+`src/engine/engine.h`, internal, is the interface of one connection's half of a
+protocol: octets in, octets out, the time, one next deadline, and the requests. An
+engine opens no socket and reads no clock, so all of it can be tested from memory.
+Neither HTTP/1.1 nor HTTP/2 is written yet; the tests use a protocol that follows a
+script.
+
+What both versions need is once, in `engine.c`:
+
+- **A request is judged before a protocol sees it.** The library writes `Host`,
+  `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`,
+  `Proxy-Connection`, `TE`, `Upgrade` and `Expect`, and refuses them from a caller. No
+  field, method, authority or target can end its line early.
+- **Every request that was begun gets exactly one end**, also when it is canceled,
+  when its engine is destroyed, and when a protocol's code reports out of order,
+  which ends it as an internal error. The stream is the caller's memory and may be
+  freed in its end, so a report returns whether the stream is still there.
+- **The end says whether the server acted on the request**: it did not, it may have,
+  or it did. A client may repeat a request that is not idempotent only after the
+  first (RFC 9110 section 9.2.2).
+- **Content is counted before it is sent** against the declared length. Too much, or
+  an end too early, is refused with nothing sent, so a mistake of the caller does not
+  break the connection.
+- **Trailers only after content of no declared length**, in both versions, because
+  HTTP/1.1 has a place for them only after chunks.
 
 ## Conventions the code will follow
 

@@ -86,8 +86,9 @@ typedef enum {
 typedef struct GHCLI_Url {
   GHCLI_Scheme scheme;      ///< The scheme.
   GHCLI_HostKind host_kind; ///< What the host is.
-  /** The host in lower case; an IPv6 address in its usual short form and
-   *  without its brackets. Never empty. */
+  /** The host in lower case and in ASCII, as the DNS and `Host` have it; an
+   *  IPv6 address in its usual short form and without its brackets. Never
+   *  empty. */
   const char * host;
   size_t host_len;     ///< The length of `host`.
   uint8_t address[16]; ///< An address in network order; IPv4 uses four.
@@ -113,13 +114,17 @@ typedef struct GHCLI_Url {
  * and ports above 65535; and any octet that RFC 3986 does not allow where it
  * stands, spaces, controls and backslashes among them.
  *
+ * A host in Unicode, as UTF-8, becomes its ASCII form by UTS #46, and what
+ * comes out is held to the same rules: `http://Bücher.example/` has the host
+ * `xn--bcher-kva.example`. A name that is ASCII is not converted, so an `xn--`
+ * label in one is not checked.
+ *
  * @param text The URL; it needs no zero at its end.
  * @param len The length of @p text.
  * @param allocator Where the URL is allocated; NULL for the default.
  * @param out_url Receives the URL; written only on success.
  * @return ::GHCLI_OK; ::GHCLI_ERR_INVALID; ::GHCLI_ERR_UNSUPPORTED for another
- *         scheme or a host name that is not ASCII; ::GHCLI_ERR_LIMIT past
- *         ::GHCLI_URL_MAX; or ::GHCLI_ERR_OOM.
+ *         scheme; ::GHCLI_ERR_LIMIT past ::GHCLI_URL_MAX; or ::GHCLI_ERR_OOM.
  */
 GHCLI_API GHCLI_Result ghcli_url_parse(const char * text, size_t len,
     const GHCLI_Allocator * allocator, GHCLI_Url ** out_url);

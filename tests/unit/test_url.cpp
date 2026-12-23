@@ -154,8 +154,59 @@ TEST(Url, HostNames) {
   }
   EXPECT_EQ(Read("http://" + label + "a/"), kInvalid) << "[check: url-label]";
   EXPECT_EQ(Read("http://" + longest + "b/"), kInvalid) << "[check: url-name]";
-  EXPECT_EQ(Read("http://b\xC3\xBC" "cher.example/"), kUnsupported)
-      << "[check: url-host-ascii]";
+}
+
+// A host in Unicode is read as the ASCII name the DNS has for it, and then held
+// to every rule a name in ASCII is held to.
+TEST(Url, HostsInUnicode) {
+  const std::string bucher = "b\xC3\xBC" "cher";
+  EXPECT_EQ(Read("http://B\xC3\x9C" "cher.Example/"),
+      "http://xn--bcher-kva.example/")
+      << "[check: url-host-unicode]";
+  // What a name in ASCII may have, one in Unicode may have too.
+  EXPECT_EQ(Read("http://" + bucher + ".example./"),
+      "http://xn--bcher-kva.example./")
+      << "[check: url-host-unicode-dot]";
+  EXPECT_EQ(Read("http://_a." + bucher + "/"), "http://_a.xn--bcher-kva/")
+      << "[check: url-host-unicode-underscore]";
+  EXPECT_EQ(Read("http://a--b.r3---s." + bucher + "/"),
+      "http://a--b.r3---s.xn--bcher-kva/")
+      << "[check: url-host-unicode-hyphens]";
+  // Full-width digits and dots are an address once they are converted.
+  Url u;
+  ASSERT_EQ(Parse("http://\xEF\xBC\x91\xE3\x80\x82"
+                  "2.3.4/",
+                &u),
+      GHCLI_OK);
+  EXPECT_EQ(u->host_kind, GHCLI_HOST_IPV4);
+  EXPECT_EQ(std::string(u->host), "1.2.3.4");
+
+  for (const std::string & host : {
+           std::string("a\xEF\xBC\x8F" "b"), // a full-width solidus
+           std::string("a\xEF\xBC\xA0" "b"), // a full-width @
+           std::string("\xEF\xBC\x91\xEF\xBC\x92\xEF\xBC\x97.1"), // 127.1
+           std::string("\xC2\xAD"),         // a soft hyphen, and nothing else
+           std::string("a.\xC2\xAD.b"),     // an empty label
+           std::string("\xCC\x81" "a"),     // a mark in the first place
+           std::string("a\xE2\x80\x8D" "b"), // a joiner that joins nothing
+           bucher + ".xn--X",               // a label that encodes nothing
+           std::string("a\xFF"),           // not UTF-8
+       }) {
+    EXPECT_EQ(Read("http://" + host + "/"), kInvalid)
+        << host << " [check: url-host-unicode-rules]";
+  }
+  // The lengths are those of the ASCII form.
+  std::string label;
+  for (int i = 0; i < 57; i++) {
+    label += "\xC3\xBC";
+  }
+  EXPECT_NE(Read("http://" + label + "/"), kInvalid);
+  EXPECT_EQ(Read("http://" + label + "\xC3\xBC/"), kInvalid);
+  std::string name;
+  for (int i = 0; i < 4; i++) {
+    name += label + ".";
+  }
+  EXPECT_EQ(Read("http://" + name + "/"), kInvalid);
 }
 
 // What a resolver reads as an address has to be one in its ordinary form.
