@@ -23,6 +23,9 @@
 namespace page {
 
 inline const char HELLO[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+/** The same, and the next request needs another connection. */
+inline const char HELLO_ONCE[] =
+    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello";
 
 struct Url {
   GHCLI_Url * u = nullptr;
@@ -75,6 +78,7 @@ struct Told {
   bool consume = true;
   size_t held = 0;
   std::function<void()> on_head, on_room, on_end, on_content;
+  std::function<int()> on_rewind; // set before options()
 
   ~Told() {
     release();
@@ -128,6 +132,11 @@ struct Told {
         me->on_room();
       }
     };
+    if (on_rewind) {
+      o.handler.on_rewind = [](void * t, GHCLI_Request *) {
+        return static_cast<Told *>(t)->on_rewind();
+      };
+    }
     o.handler.on_end = [](void * t, GHCLI_Request *, const GHCLI_End * e) {
       Told * me = static_cast<Told *>(t);
       me->ends++;

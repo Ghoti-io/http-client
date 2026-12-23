@@ -153,10 +153,10 @@ def tls_cases():
         def add(kind, name, args, wanted):
             out.append((program + "/" + kind, name, args, wanted))
         add("server", "TLS 1.3", ca + get, dict(good, tls="0304", resumed="0"))
-        add("server", "TLS 1.3, resumed", ["--twice"] + ca + get,
+        add("server", "TLS 1.3, resumed", ["--times", "2"] + ca + get,
             dict(good, tls="0304", resumed="1"))
         add("server+12", "TLS 1.2", ca + get, dict(good, tls="0303", resumed="0"))
-        add("server+12", "TLS 1.2, resumed", ["--twice"] + ca + get,
+        add("server+12", "TLS 1.2, resumed", ["--times", "2"] + ca + get,
             dict(good, tls="0303", resumed="1"))
         for kind, version in (("server+asks", "0304"), ("server+12+asks", "0303")):
             add(kind, "a certificate it asks for", mine + get,
@@ -200,7 +200,20 @@ def cases(big):
         ("nginx", "and refused before it is sent",
          ["--expect"] + sent + ["POST", "@/small.txt"],
          dict(whole, status="413", interim="0", stopped="1")),
+        # nginx says when a connection has had its last request, and not when it has
+        # waited long enough: then a request can cross the end of its connection.
+        ("nginx", "a connection for 7 requests, 50 times",
+         ["--times", "50", "GET", "@/few/small.txt"],
+         dict(small, same="50", reused="42", attempts="1")),
+        ("nginx", "a connection for 100 ms, asked again after about as long",
+         ["--times", "120", "--pause", "90", "109", "GET", "@/brief/small.txt"],
+         dict(small, same="120", reused=range(1, 119))),
         ("apache2", "a file", ["GET", "@/small.txt"], small),
+        ("apache2", "the connection is kept", ["--times", "20", "GET", "@/small.txt"],
+         dict(small, same="20", reused="19")),
+        ("apache2", "and after an upload",
+         ["--times", "3"] + sent + ["POST", "@/cgi/echo"],
+         dict(file_big, same="3", reused="2")),
         ("apache2", "a large file", ["GET", "@/big.bin"], file_big),
         ("apache2", "304 has no content",
          ["--field", "If-None-Match", "*", "GET", "@/big.bin"],
@@ -220,6 +233,9 @@ def cases(big):
          dict(file_big, read="%d" % BIG)),
         ("go", "it says to continue", ["--expect"] + sent + ["PUT", "@/echo"],
          dict(file_big, interim="100")),
+        ("go", "chunks and trailers, on one connection",
+         ["--times", "5"] + stream + ["--sum", "POST", "@/echo"],
+         dict(file_big, same="5", reused="4")),
         ("go", "early hints", ["GET", "@/hints"],
          dict(ok, interim="103103", **content(b"after hints"))),
         ("go", "an answer before the content is read",
@@ -235,6 +251,8 @@ def cases(big):
          stream + ["POST", "@/any"], file_big),
         ("http-server", "it says to continue",
          ["--expect"] + sent + ["POST", "@/any"], dict(file_big, interim="100")),
+        ("http-server", "the connection is kept",
+         ["--times", "20", "GET", "@/whoami"], dict(ok, same="20", reused="19")),
         ("http-server", "what it knows of the request", ["GET", "@/whoami"], ok),
     ]
 
@@ -281,7 +299,9 @@ def main():
             done += 1
             got = ask(box, peer, args, ports[peer])
             wrong = ["%s is %r, not %r" % (k, got.get(k), v)
-                     for k, v in wanted.items() if got.get(k) != v]
+                     for k, v in wanted.items() if not (
+                         int(got.get(k, -1)) in v if isinstance(v, range)
+                         else got.get(k) == v)]
             if not got["server"].startswith(SAYS.get(peer, "")):
                 wrong.append("server is %r" % got["server"])
             failed += bool(wrong)

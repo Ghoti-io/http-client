@@ -1,0 +1,153 @@
+/*
+ * SPDX-License-Identifier: LGPL-3.0-only
+ *
+ * Copyright (C) 2026 Corey Pennycuff
+ *
+ * This file is part of Ghoti.io HTTP Client.
+ *
+ * Ghoti.io HTTP Client is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License version 3 as
+ * published by the Free Software Foundation.
+ *
+ * Ghoti.io HTTP Client is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU Lesser General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/**
+ * @file link.h
+ *
+ * A connection of a client's, with the engine that speaks on it (link.c), and the pool
+ * that a loop's connections are kept in (lane.c).
+ *
+ * A link belongs to its place in the pool and never to a request: requests come and go
+ * on it. Everything here is called on the loop's thread, but for ghcli_lanes_drain().
+ */
+
+#ifndef GHOTI_IO_GHCLI_SRC_CLIENT_LINK_H
+#define GHOTI_IO_GHCLI_SRC_CLIENT_LINK_H
+
+#include <ghoti.io/http-client/macros.h>
+
+#include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/net/address.h>
+#include <ghoti.io/net/dial.h>
+#include <ghoti.io/net/pool.h>
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "../engine/engine.h"
+#include "internal.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ---- A loop's pool ---------------------------------------------------------------------
+
+/** What a request asks a connection for. Borrowed. */
+typedef struct GHCLI_Route {
+  const GHCLI_Url * url;
+  const GNIO_AddressRule * rule; ///< NULL for none.
+} GHCLI_Route;
+
+/**
+ * Wait for a connection in the pool of @p loop, which is made if there is none.
+ *
+ * @p fn is told with @p user, whose first member must be a GHCLI_Route that stays valid
+ * until then. A place's data is its GHCLI_Link.
+ */
+GNIO_Result ghcli_lane_acquire(GHCLI_Client * client, GCU_Loop * loop,
+    const GHCLI_Route * route, GNIO_PoolUse use, GNIO_PoolReadyFn fn, void * user,
+    GNIO_PoolWait ** out_wait);
+
+/** Let every connection go; from any thread. Nonzero when there is no pool left. */
+int ghcli_lanes_drain(GHCLI_Client * client);
+
+// ---- A connection ------------------------------------------------------------------------
+
+typedef struct GHCLI_Link {
+  GHCLI_Client * client;
+  GCU_Loop * loop;
+  GNIO_PoolPlace * place;
+  size_t refs;
+
+  // Which.
+  GHCLI_Url * url;
+  size_t tls_number; ///< Of its TLS endpoint.
+
+  // What opening it came to. The phase stays at the last one reached.
+  GHCLI_Phase phase;
+  GHCLI_Result why;
+  GHCLI_Cause cause;
+  const char * setting;
+  GNIO_DialReport report;
+  GHCLI_TlsReport tls;
+
+  GNIO_Dial * dial;
+  GNIO_Conn * conn;
+  int conn_over;  ///< It has ended.
+  int opened;     ///< The pool was told that it is open,
+  int removed;    ///< and that it is no more.
+  int closing;    ///< This side has closed it, or is about to.
+  uint64_t close_at; ///< When a close that is under way is cut short.
+
+  GHCLI_Engine * engine;
+  size_t room;    ///< What the pool believes.
+  size_t over;    ///< Uses that ended and that the pool has not been told of.
+  int depth;
+  int again;
+  int paused;
+  int eof; ///< One of link.c's Eof.
+  int eof_told;
+  uint8_t * held; ///< What the engine did not take of an on_data.
+  size_t held_at;
+  size_t held_len;
+  GCU_Loop_Op timer;
+  uint64_t timer_at;
+} GHCLI_Link;
+
+/** Begin a connection for @p place. Another result than ::GNIO_OK: nothing was begun,
+ *  and the place's data says why if there is any. */
+GNIO_Result ghcli_link_open(GHCLI_Client * client, GCU_Loop * loop,
+    GNIO_PoolPlace * place, const GHCLI_Route * route);
+
+/** Fill in the endpoint and the name to check the certificate against, both borrowed
+ *  from the client and @p url. Returns the endpoint's number. */
+size_t ghcli_link_tls(
+    const GHCLI_Client * client, const GHCLI_Url * url, GNIO_DialOptions * options);
+
+/** The pool wants it closed. */
+void ghcli_link_close(GHCLI_Link * link);
+
+/** The place is no more. */
+void ghcli_link_unref(GHCLI_Link * link);
+
+/** The first and the last of every way in. Octets move in the outermost leave. */
+void ghcli_link_enter(GHCLI_Link * link);
+void ghcli_link_leave(GHCLI_Link * link);
+
+/** Move octets now, in the outermost way in, and leave without moving any. */
+void ghcli_link_steps(GHCLI_Link * link);
+void ghcli_link_settle(GHCLI_Link * link);
+
+/** Begin a request, one use of the place being its. */
+GHCLI_Result ghcli_link_begin(GHCLI_Link * link, GHCLI_EngineStream * stream,
+    const GHCLI_EngineHandler * handler, void * user, const GHCLI_EngineRequest * ask);
+
+/** That use is over, also when it was not begun. Inside a way in. */
+void ghcli_link_done(GHCLI_Link * link);
+
+/** A response says how long the server keeps the connection. */
+void ghcli_link_heard(GHCLI_Link * link, const GHTTP_Headers * fields);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // GHOTI_IO_GHCLI_SRC_CLIENT_LINK_H

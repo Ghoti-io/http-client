@@ -36,14 +36,14 @@ GHCLI_ClientConfig trusting() {
   return c;
 }
 
-/** A server that says hello, and the loop it is on. */
+/** A server that says hello once for each connection, and the loop it is on. */
 struct Site {
   Loop loop;
   TlsSide side;
   Server server;
   explicit Site(const std::string & name,
       const std::function<void(GTLS_ContextConfig &)> & change = nullptr,
-      const std::function<void(Peer &)> & answer = always(HELLO),
+      const std::function<void(Peer &)> & answer = always(HELLO_ONCE),
       const char * ip = "127.0.0.1") :
       side(name, change), server(loop, answer, ip, side.endpoint) {}
 
@@ -83,6 +83,21 @@ TEST(ClientTls, ARequestAndItsResponseGoOverIt) {
     EXPECT_EQ(t.end.tls.client_auth, GTLS_CLIENT_AUTH_NOT_REQUESTED);
     EXPECT_EQ(site.server.peers.at(0).seen.find("GET / HTTP/1.1\r\n"), 0u);
   }
+}
+
+TEST(ClientTls, AConnectionIsKeptOverItAndClosedInOrder) {
+  Site site("server", nullptr, always(HELLO));
+  Client c(site.loop, trusting());
+  for (int i = 0; i < 3; i++) {
+    Told t;
+    site.visit(c, t);
+    EXPECT_EQ(t.why(), "none receiving 2 -");
+    EXPECT_EQ(t.end.reused, i > 0);
+    EXPECT_EQ(t.end.tls.version, 0x0304u) << "told of a kept one too";
+  }
+  EXPECT_EQ(site.server.peers.size(), 1u);
+  c.destroy();
+  EXPECT_TRUE(site.server.peers.at(0).eof) << "with its close_notify";
 }
 
 TEST(ClientTls, TheHostInTheUrlIsTheOneChecked) {
@@ -228,18 +243,17 @@ TEST(ClientTls, TheHandshakeIsTimedAndCanBeCanceled) {
     EXPECT_EQ(t.why(), "timeout securing 0 handshake_ms")
         << "[check: tls-handshake-timed]";
   }
-  Client c(loop, trusting());
   {
+    Client c(loop, trusting());
     Told t;
     GHCLI_RequestOptions o = t.options(u);
     o.request_ms = 60;
     t.start(c, o);
-    ASSERT_TRUE(t.finish(loop));
-    EXPECT_EQ(t.why(), "timeout securing 0 request_ms")
-        << "[check: tls-request-timed]";
+    ASSERT_TRUE(t.finish(loop)) << "[check: tls-request-timed]";
+    EXPECT_EQ(t.why(), "timeout securing 0 request_ms");
   }
+  Client c(loop, trusting());
   Told t;
-  silent.peers.clear();
   silent.on_data = [&t](Peer &) { (void)ghcli_request_cancel(t.r); };
   t.start(c, t.options(u));
   ASSERT_TRUE(t.finish(loop));

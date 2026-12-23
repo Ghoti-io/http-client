@@ -65,9 +65,8 @@ that first follows it.
 - **Revocation of a server's certificate.** The evidence is fetched by
   [certificate-fetch](https://github.com/Ghoti-io/certificate-fetch), which
   `http-server` uses as well. Neither runtime depends on the other.
-- **Proxies and pooling.** SOCKS5 and HTTP CONNECT proxies and connection
-  pooling come through `net`, which is planned to grow them with the first
-  client that needs them.
+- **Proxies.** SOCKS5 and HTTP CONNECT proxies come through `net`, which is planned to
+  grow them with the first client that needs them.
 
 Its protocol engines are its own. What it shares with `http-server` is the
 codec, `http`: the server's engines are written for the server's role throughout,
@@ -83,7 +82,10 @@ several clients exist.
 - `cutil`, for the allocator, the event loop, sockets and locks.
 - `unicode`, for the ASCII form of a host.
 - `http`, for the HTTP codecs.
-- `net`, for dialing, connections, the memory budget and fibers.
+- `net`, for dialing, connections, the pools they are kept in, the memory budget and
+  fibers.
+- `chron`, for the date in a `Retry-After`.
+- `security`, for the random part of a retry's delay.
 - `tls` and `certificate`, for the settings of TLS, the trusted roots and the client's
   own certificates.
 - `certificate-fetch`, for the evidence that a server's certificate is revoked.
@@ -112,7 +114,8 @@ build.
 - The interface of the protocol engines, internal (*Engines*, below), and the HTTP/1.1
   engine (*HTTP/1.1*).
 - The client, `GHCLI_Client`, and requests over HTTP/1.1 (*Requests*, below),
-  in the clear or over TLS (*TLS*), one connection for each. `ghcli_fetch()` collects a small response, and
+  in the clear or over TLS (*TLS*), on connections that are kept (*Connections*) and with
+  retries (*Sending a request again*). `ghcli_fetch()` collects a small response, and
   `fiber.h` has calls that wait. `examples/get.c` uses it.
 - Unit tests of all of the above; fuzz harnesses for the URL reader,
   `tests/fuzz/fuzz_url.cpp`, and the HTTP/1.1 engine, `tests/fuzz/fuzz_h1_client.cpp`; and the gates `make test` runs.
@@ -288,8 +291,8 @@ comes within a second; if not, the connection is closed.
 
 ## Requests
 
-`src/client/request.c` joins an engine to a connection of `net`. The engine knows the
-protocol and has no socket, and the connection has the socket and knows no protocol.
+`src/client/request.c` is a request from its start to its end. It waits for a connection,
+begins on it, and may do so again.
 
 **A request is told exactly one end**, from its loop, and nothing is told from inside
 the start, the cancel or the release. A failure found at once is told on the loop's next
@@ -303,9 +306,9 @@ come from any thread. They set a flag under the request's lock and post one reco
 loop, which allocates nothing and so cannot fail for want of memory. Nothing begins
 after a release: the callbacks look at it first.
 
-**Counts.** The application's handle, the run from start to end, a dial, a connection, a
-posted record and a timer hold one count each, and the last frees the request. A client
-refuses to be destroyed while a request, a dial or a connection is left.
+**Counts.** The application's handle, the run from start to end, a posted record and a
+timer hold one count each, and the last frees the request. A client refuses to be
+destroyed while a request or a connection is left.
 
 **Calls inside calls.** The application may consume, send, cancel, release and start other
 requests from a callback. Each way into a request is counted, and only the outermost one
@@ -322,6 +325,75 @@ for one program is a hole in another.
 
 **`User-Agent`** is this library's name without a version, which would tell a server which
 defects a program has. A request's own replaces it, and an empty one leaves it out.
+
+## Connections
+
+`src/client/link.c` joins an engine to a connection of `net`: the engine knows the
+protocol and has no socket, and the connection has the socket and knows no protocol. A
+link belongs to its place in a pool and never to a request.
+
+`src/client/lane.c` has one of `net`'s pools for each loop that requests are started on,
+made with the first and gone when nothing is left in it. The pools of a client share its
+`max_connections` and `max_waiting`. A lane's pool decides who gets which connection;
+`net`'s design document has its rules.
+
+**What a connection is shared by.** Requests for the same scheme, host and port, with the
+same TLS settings and client certificate, under the same address rule. The rule is part
+of it because a request that may only reach public addresses must not ride on a connection
+that another one made to a private address.
+
+**When a connection is not used again.** Its response said so or was HTTP/1.0 without
+`keep-alive`, or ended with the connection; octets came after the response, which would
+be read as the next one's; or the response was given up with more left than is worth
+reading. HTTP/1.1's engine knows all of these, and says that it has no room.
+
+**How long one is kept**: `pool_idle_ms`, and for new requests no longer than
+`connection_life_ms`. A `Keep-Alive: timeout=` makes the first shorter and never longer,
+by a second less than it says, or by half when it says two or less. The field is in no
+current standard, and servers send it; a connection that is kept past it fails the request
+that is put on it. Closing is in order, with a `close_notify` over TLS and a FIN.
+
+**A connection outlives the request it was opened for.** When that is canceled, the dial goes
+on, for the next request in turn or as an idle connection. It is closed when something
+else needs its place.
+
+**Destroying a client** lets its idle connections go, each on its own loop. A loop that is
+destroyed first takes its connections with it.
+
+## Sending a request again
+
+`src/client/retry.c` decides, from facts and with no clock or socket of its own. Unasked, a
+request is repeated only where that cannot do harm:
+
+| What happened | Sent again |
+| --- | --- |
+| It was not acted on: the connection ended before the request was sent, or the server refused the stream | any request |
+| A connection that was kept ended, and no octet of a response came | an idempotent request, once, on a new connection |
+| 408 on a connection that was kept | the same |
+| 421 | any request, once, on a new connection |
+| 417 to the library's own `Expect` | any request, once, without it |
+
+It is sent three times at most. The retry after an unclear failure is not followed by
+another of its kind, as RFC 9110 section 9.2.2 has it, and it goes to a new connection
+because one that was kept as long is as likely to be dead. A failure on a connection that
+was new is told: nothing says that the next would go better.
+
+**Idempotent** are the methods for which IANA's registry says so. `idempotent` in a request's options says so of
+another, and `once` keeps any request from being repeated.
+
+**By a policy**, off unless it is given a count, the statuses it names are repeated, 429 and 503
+unless it says otherwise, and of idempotent requests only. The delay is random below a bound that
+doubles, and at least what a `Retry-After` asks. If that is more than the policy's longest
+delay, or than the request has left, the response is told at once. In one minute a client's
+retries by policy are at most ten and a tenth of its requests, so a server that is failing
+gets little more than its usual load.
+
+**Content** that was given as bytes, or of which none was taken, can be repeated. What the
+application streams can be only if its `on_rewind` goes back to the start.
+
+**The application is told of the last attempt only**: no head, content or end of the others,
+though interim responses are told as they come. `processed` in the end is the worst of all
+attempts, so a request that may have been acted on is never told as one that was not.
 
 ## Where a request may go
 

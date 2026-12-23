@@ -100,7 +100,7 @@ typedef struct GHCLI_Limits {
    */
   uint64_t max_connections;
   /**
-   * Requests waiting for a connection. One more is refused at once, so a server
+   * Requests waiting for a connection, one being opened for them included. One more is refused at once, so a server
    * that has stopped answering cannot make the queue grow without end.
    */
   uint64_t max_waiting;
@@ -145,7 +145,8 @@ typedef struct GHCLI_Limits {
  */
 typedef struct GHCLI_Timeouts {
   /**
-   * How long a request waits for a connection when all are in use.
+   * How long a request waits for a connection when all are in use. While one is opened
+   * for it, ::GHCLI_Timeouts.connect_ms and handshake_ms count instead.
    */
   uint64_t pool_wait_ms;
   /**
@@ -183,7 +184,8 @@ typedef struct GHCLI_Timeouts {
    */
   uint64_t request_ms;
   /**
-   * How long a connection is kept with no request on it. At most
+   * How long a connection is kept with no request on it, unless its server says less
+   * in a `Keep-Alive` field. At most
    * ::GHCLI_Timeouts.connection_life_ms.
    */
   uint64_t pool_idle_ms;

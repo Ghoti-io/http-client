@@ -224,13 +224,28 @@ GHCLI_Result ghcli_engine_create(const GHCLI_EngineOps * ops, void * config,
   return GHCLI_OK;
 }
 
-static void cancel_stream(GHCLI_EngineStream * s) {
+static void cut_stream(
+    GHCLI_EngineStream * s, GHCLI_Result result, GHCLI_Cause cause) {
   GHCLI_Engine * e = s->engine;
   const GHCLI_Processed processed = e->ops->cancel(e, s);
-  const GHCLI_EngineEnd end = {.result = GHCLI_ERR_IO,
-      .cause = GHCLI_CAUSE_CANCELED,
-      .processed = processed};
+  const GHCLI_EngineEnd end = {
+      .result = result, .cause = cause, .processed = processed};
   ghcli_engine_report_end(s, &end);
+}
+
+static void cancel_stream(GHCLI_EngineStream * s) {
+  cut_stream(s, GHCLI_ERR_IO, GHCLI_CAUSE_CANCELED);
+}
+
+void ghcli_engine_fail(GHCLI_Engine * e, GHCLI_Result result, GHCLI_Cause cause) {
+  if (e == NULL || e->failed) {
+    return;
+  }
+  e->failed = 1;
+  e->draining = 1;
+  while (e->streams != NULL) {
+    cut_stream(e->streams, result, cause);
+  }
 }
 
 void ghcli_engine_destroy(GHCLI_Engine * e) {
@@ -345,7 +360,7 @@ GHCLI_Result ghcli_engine_drain(GHCLI_Engine * e, uint64_t now_ms) {
 }
 
 GHCLI_EngineClosing ghcli_engine_closing(const GHCLI_Engine * e) {
-  return e == NULL ? GHCLI_ENGINE_ABORT : e->ops->closing(e);
+  return e == NULL || e->failed ? GHCLI_ENGINE_ABORT : e->ops->closing(e);
 }
 
 // ---- Requests --------------------------------------------------------------------

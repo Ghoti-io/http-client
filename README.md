@@ -24,6 +24,9 @@ The library has not had its first release, so all of this can still change.
   [`request.h`](include/ghoti.io/http-client/request.h) and
   [`client.h`](include/ghoti.io/http-client/client.h). A server is made to wait when
   you are slow to read.
+- Connections are kept and used again, and a request that finds one closed is sent on
+  another when that is safe. Repeating a request because of a status such as 503 is
+  yours to turn on, in [`retry.h`](include/ghoti.io/http-client/retry.h).
 - A small response in one call: `ghcli_fetch()` in
   [`fetch.h`](include/ghoti.io/http-client/fetch.h).
 - The same from a fiber, with calls that wait, in
@@ -62,9 +65,11 @@ cc -o get examples/get.c $(pkg-config --cflags --libs ghoti.io-http-client-0)
 ## Working on HTTP Client
 
 It needs [CUtil](https://github.com/Ghoti-io/cutil),
+[Security](https://github.com/Ghoti-io/security),
 [Unicode](https://github.com/Ghoti-io/unicode),
 [Certificate](https://github.com/Ghoti-io/certificate),
 [TLS](https://github.com/Ghoti-io/tls),
+[Chron](https://github.com/Ghoti-io/chron),
 [HTTP](https://github.com/Ghoti-io/http),
 [Net](https://github.com/Ghoti-io/net) and
 [Certificate Fetch](https://github.com/Ghoti-io/certificate-fetch), which the suite installs for you. The tests need

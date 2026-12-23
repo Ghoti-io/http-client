@@ -61,6 +61,7 @@ struct Peer {
   int stage = 0;       // the test's
   bool closing = false;
   bool ended = false;
+  bool eof = false; // the client closed its side in order
   GNIO_EndReason reason = GNIO_END_OPEN; // why
   std::string name;                      // the server_name it sent
   int certified = 0; // a certificate asked for after the handshake was given
@@ -108,6 +109,15 @@ struct Peer {
   bool asked() const {
     return seen.find("\r\n\r\n") != std::string::npos;
   }
+  // How many requests have arrived, as far as their heads go.
+  int requests() const {
+    static const std::string line = " HTTP/1.1\r\n";
+    int n = 0;
+    for (size_t at = 0; (at = seen.find(line, at)) != std::string::npos; at++) {
+      n += seen.find("\r\n\r\n", at) != std::string::npos;
+    }
+    return n;
+  }
 };
 
 struct Server {
@@ -153,6 +163,7 @@ struct Server {
         peer.certified = s == GTLS_CLIENT_AUTH_AUTHENTICATED;
         peer.server->on_data(peer);
       };
+      h->on_read_eof = [](GNIO_Conn *, void * p) { static_cast<Peer *>(p)->eof = true; };
       h->on_drain = [](GNIO_Conn *, void * p) { static_cast<Peer *>(p)->flush(); };
       h->on_end = [](GNIO_Conn * conn, void * p, GNIO_EndReason why) {
         static_cast<Peer *>(p)->conn = nullptr;
@@ -186,8 +197,8 @@ struct Server {
 // Answer each request with the same bytes, and close when `close` says so.
 inline std::function<void(Peer &)> always(std::string answer, bool close = false) {
   return [answer, close](Peer & p) {
-    if (p.stage == 0 && p.asked()) {
-      p.stage = 1;
+    while (p.stage < p.requests()) {
+      p.stage++;
       p.write(answer);
       if (close) {
         p.close();

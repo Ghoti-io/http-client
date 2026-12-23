@@ -232,6 +232,7 @@ struct GHCLI_Engine {
   uint64_t now_ms;                   ///< The last time told; never goes back.
   int busy;                          ///< Inside feed, eof, tick or output_consume.
   int draining;
+  int failed;                        ///< ghcli_engine_fail().
   GHCLI_EngineStream * streams;      ///< Those in progress.
   size_t stream_count;
   uint64_t internal_errors;          ///< Broken promises of a protocol's code.
@@ -295,6 +296,9 @@ GHCLI_Result ghcli_engine_feed(GHCLI_Engine * engine, uint64_t now_ms,
 /** @brief Tell an engine that nothing more arrives. Only after it has taken all that
  *         did. */
 GHCLI_Result ghcli_engine_eof(GHCLI_Engine * engine, uint64_t now_ms, int clean);
+/** @brief The connection cannot go on, for a reason that is not the protocol's: end
+ *         every request in progress with it, and close. */
+void ghcli_engine_fail(GHCLI_Engine * engine, GHCLI_Result result, GHCLI_Cause cause);
 /** @brief Whether to read from the connection now. */
 int ghcli_engine_wants_read(const GHCLI_Engine * engine);
 /** @brief What to send; valid until the next call that takes a time. */

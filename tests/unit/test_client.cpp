@@ -560,22 +560,25 @@ TEST(ClientLimits, ConnectionsAreCounted) {
   GHCLI_ClientConfig cfg = config();
   cfg.limits.max_connections = 2;
   cfg.limits.max_connections_per_key = 2;
+  cfg.timeouts.pool_wait_ms = 100;
   Client c(loop, cfg);
-  Url u(s.url("/"));
+  Url u(s.url("/")), elsewhere(s.url("/", "localhost"));
   Told a, b, third;
   a.start(c, a.options(u));
   b.start(c, b.options(u));
-  third.start(c, third.options(u));
+  third.start(c, third.options(elsewhere));
   ASSERT_TRUE(third.finish(loop)) << "[check: connections-capped]";
-  EXPECT_EQ(third.end.result, GHCLI_ERR_LIMIT);
-  EXPECT_EQ(third.why(), "limit starting 0 max_connections");
+  EXPECT_EQ(third.end.result, GHCLI_ERR_IO);
+  EXPECT_EQ(third.why(), "timeout queued 0 pool_wait_ms");
+  EXPECT_EQ(third.end.attempts, 0u);
+  EXPECT_EQ(s.peers.size(), 2u);
   EXPECT_EQ(a.ends + b.ends, 0);
   ASSERT_EQ(ghcli_request_cancel(a.r), GHCLI_OK);
   ASSERT_TRUE(a.finish(loop));
   loop.run_for(20);
   Told again;
   again.start(c, again.options(u));
-  loop.run_for(30);
+  EXPECT_TRUE(loop.until([&] { return s.peers.size() == 3; }));
   EXPECT_EQ(again.ends, 0) << again.why();
 }
 
@@ -613,14 +616,19 @@ TEST(ClientCancel, AnywhereItEndsOnceAndNeverInsideTheCall) {
   EXPECT_EQ(early.why(), "canceled starting 0 -");
   EXPECT_EQ(looking.why(), "canceled connecting 0 -");
   EXPECT_EQ(waiting.why(), "canceled waiting 1 -");
-  EXPECT_EQ(names.canceled, 1)
-      << "[check: dial-canceled]";
+  EXPECT_EQ(names.canceled, 0) << "another request may want the connection";
   for (Told * t : {&early, &looking, &waiting}) {
     EXPECT_EQ(t->ends, 1);
     EXPECT_EQ(ghcli_request_cancel(t->r), GHCLI_OK);
     EXPECT_EQ(ghcli_request_start(t->r, loop.gcu), GHCLI_ERR_INVALID);
   }
   EXPECT_TRUE(s.peers.at(0).ended);
+  for (Told * t : {&unstarted, &early, &looking, &waiting}) {
+    t->release();
+  }
+  c.destroy();
+  EXPECT_EQ(names.canceled, 1)
+      << "[check: dial-canceled]";
 }
 
 TEST(ClientCancel, FromInsideACallback) {

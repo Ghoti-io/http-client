@@ -29,6 +29,23 @@
  * whatever happens. None is called from inside ghcli_request_start(), _cancel() or
  * _release().
  *
+ * **Connections** are kept and used again, by one request at a time in HTTP/1.1. A
+ * request waits for one when as many are open as ::GHCLI_Limits allows.
+ *
+ * **A request may be sent more than once** for one start, and the application is told
+ * only of the last time. It happens unasked where it can do no harm:
+ *
+ * - The server certainly did nothing with it: any request.
+ * - A connection that was kept from before ended with no response: once, and only an
+ *   idempotent request, since the server may have acted on it (RFC 9110 section 9.2.2).
+ *   So for a 408 on such a connection.
+ * - A 421 is asked again once on another connection (section 15.5.20), and a 417 once
+ *   without `Expect` (section 10.1.1).
+ *
+ * That is three times at most. ::GHCLI_ClientConfig.retry adds statuses such as 503.
+ * Content the application has begun to send is repeated only if it says that it can
+ * start over (`on_rewind`). ::GHCLI_RequestOptions.once rules all of it out.
+ *
  * **Threads.** ghcli_request_cancel() and ghcli_request_release() may be called
  * from any thread. Everything else is for the loop's thread, once the request is
  * started, and may be called from inside a callback, for the same request or
@@ -140,6 +157,8 @@ GHCLI_API const char * ghcli_cause_string(GHCLI_Cause cause);
 /** @brief How far a request had come. */
 typedef enum GHCLI_Phase {
   GHCLI_PHASE_STARTING = 0, ///< Nothing was done yet.
+  /** It waited for a connection to come free, or for the time to send it again. */
+  GHCLI_PHASE_QUEUED,
   GHCLI_PHASE_CONNECTING,   ///< The name was looked up and its addresses tried.
   GHCLI_PHASE_SECURING,     ///< The TLS handshake was under way.
   GHCLI_PHASE_SENDING,      ///< Its content was not all given over.
@@ -166,14 +185,17 @@ typedef struct GHCLI_End {
   GHCLI_Result result; ///< ::GHCLI_OK only for a whole response.
   GHCLI_Cause cause;   ///< Why not.
   GHCLI_Phase phase;   ///< How far it had come.
-  GHCLI_Processed processed; ///< Whether the server acted on it.
+  /** Whether the server acted on it, any of the times it was sent. */
+  GHCLI_Processed processed;
   /** For ::GHCLI_CAUSE_TIMEOUT, the field of ::GHCLI_Timeouts; for
    *  ::GHCLI_CAUSE_LIMIT, that of ::GHCLI_Limits, or `max_bytes` for ghcli_fetch().
    *  A static string; or NULL. */
   const char * setting;
   uint32_t code;       ///< The HTTP/2 error code of a reset stream, else 0.
-  /** What `net` said of connecting: the failure, the system's error, how many
-   *  attempts, how long, and the address. All zero when nothing was dialed. */
+  uint32_t attempts;   ///< How often it was sent; 0 when it never had a connection.
+  int reused;          ///< The last time, on a connection that had been used before.
+  /** What `net` said of making the connection it had last: the failure, the system's
+   *  error, how many attempts, how long, and the address. All zero without one. */
   GNIO_DialReport dial;
   GHCLI_TlsReport tls; ///< Of the connection. All zero without TLS.
 } GHCLI_End;
@@ -201,9 +223,17 @@ typedef struct GHCLI_RequestHandler {
   /**
    * ghcli_request_send() can take content: called once when the connection is there,
    * for ::GHCLI_CONTENT_LENGTH and ::GHCLI_CONTENT_STREAMED, and again after a send
-   * that took less than it was given. Required for those two.
+   * that took less than it was given. Required for those two. It is called anew when
+   * the request is sent again.
    */
   void (*on_room)(void * user, GHCLI_Request * request);
+  /**
+   * The request is to be sent again and some of its content was taken: go back to its
+   * first octet, which the next `on_room` asks for. Return 0 when that cannot be done;
+   * the request then ends as it would have. NULL says so of every request. It may be
+   * called from inside ghcli_request_send(), which then took nothing.
+   */
+  int (*on_rewind)(void * user, GHCLI_Request * request);
   /** The end, and the last call. The request may be released here. */
   void (*on_end)(void * user, GHCLI_Request * request, const GHCLI_End * end);
 } GHCLI_RequestHandler;
@@ -233,6 +263,11 @@ typedef struct GHCLI_RequestOptions {
   /** Where this request may go, besides what the client's rule says: it can only be
    *  stricter. NULL is no further rule; one of zero allows public addresses only. */
   const GNIO_AddressRule * address_rule;
+  /** Sending it twice does what sending it once does, though its method does not
+   *  promise that: a POST with a key that the server knows it by, say. The methods that
+   *  promise it are those of IANA's registry, GET, HEAD, PUT and DELETE among them. */
+  int idempotent;
+  int once; ///< Never send it again, whatever happens.
   /** This request's own ::GHCLI_Timeouts.request_ms; 0 is the client's. */
   uint64_t request_ms;
   GHCLI_RequestHandler handler; ///< Who is told.
@@ -275,13 +310,16 @@ GHCLI_API GHCLI_Result ghcli_request_start(GHCLI_Request * request, GCU_Loop * l
  * @param len How much.
  * @param end This is the last of it. Content of a declared length needs it too: the
  *        request is not complete without.
- * @param out_taken How much was taken. When it is less than @p len the content has not
+ * @param out_taken How much was taken. It is 0 with ::GHCLI_OK while the request
+ *        waits to be sent again. When it is less than @p len the content has not
  *        ended, and `on_room` says when to go on with the rest;
  *        it is never called from inside this.
  * @return ::GHCLI_OK; ::GHCLI_ERR_INVALID, with nothing taken, for a request that is
  *         not sending (`on_room` was not called yet, the content has ended, or the
  *         server wants no more), or content that does not add up to the declared length; or why
- *         the request has ended.
+ *         the request has ended. A server known to speak HTTP/1.0 only cannot be sent
+ *         content of a length not known: the request ends with
+ *         ::GHCLI_ERR_UNSUPPORTED and ::GHCLI_CAUSE_PROTOCOL.
  */
 GHCLI_API GHCLI_Result ghcli_request_send(GHCLI_Request * request, const void * data,
     size_t len, int end, size_t * out_taken);
@@ -293,7 +331,8 @@ GHCLI_API GHCLI_Result ghcli_request_send(GHCLI_Request * request, const void * 
  * @param fields The trailers. A field that RFC 9110 section 6.5.1 keeps out of
  *        trailers is refused.
  * @param field_count How many.
- * @return As ghcli_request_send().
+ * @return As ghcli_request_send(); ::GHCLI_ERR_REFUSED while the request waits to be
+ *         sent again, and `on_room` follows.
  */
 GHCLI_API GHCLI_Result ghcli_request_send_trailers(
     GHCLI_Request * request, const GHCLI_Field * fields, size_t field_count);

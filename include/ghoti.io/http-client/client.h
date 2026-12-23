@@ -35,6 +35,7 @@
 #include <ghoti.io/http-client/core.h>
 #include <ghoti.io/http-client/limits.h>
 #include <ghoti.io/http-client/request.h>
+#include <ghoti.io/http-client/retry.h>
 #include <ghoti.io/http-client/tls.h>
 #include <ghoti.io/http-client/url.h>
 
@@ -81,6 +82,9 @@ typedef struct GHCLI_ClientConfig {
   /** Looks names up; NULL for the system's. Borrowed for the client's life, and
    *  called on every loop that requests are started on. */
   const GNIO_Resolver * resolver;
+  /** When a request is sent again because of its response's status; never, by default
+   *  (retry.h). */
+  GHCLI_RetryPolicy retry;
   GHCLI_TlsSettings tls; ///< How `https:` origins are trusted (tls.h).
 } GHCLI_ClientConfig;
 
@@ -93,7 +97,7 @@ GHCLI_API void ghcli_client_config_default(GHCLI_ClientConfig * config);
  * @param config The settings; NULL for the defaults.
  * @param out_client Receives the client; destroy it with ghcli_client_destroy().
  * @param out_problem Receives what was wrong with the settings, a static string: the
- *        field of ::GHCLI_Limits or ::GHCLI_Timeouts, or a sentence; NULL when that is
+ *        field of ::GHCLI_Limits, ::GHCLI_Timeouts or ::GHCLI_RetryPolicy, or a sentence; NULL when that is
  *        not why. May be NULL.
  * @return ::GHCLI_OK; ::GHCLI_ERR_INVALID for settings that cannot be used;
  *         ::GHCLI_ERR_IO when the system's trusted roots are wanted and none could be
@@ -105,7 +109,9 @@ GHCLI_API GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
 /**
  * @brief Destroy a client that nothing uses any more.
  *
- * Release every request and run their loops first. A connection or a lookup that is
+ * Release every request first. This then lets the connections go that were kept, each
+ * on its loop, which has to run for it; or destroy the loops first, which does the
+ * same. A connection or a lookup that is
  * being given up holds the client a little longer than its request, and one whose TLS
  * failed for up to two seconds, while the server is told why.
  *

@@ -35,6 +35,7 @@
 #include <string.h>
 
 #include "internal.h"
+#include "link.h"
 
 // A product name is a token (RFC 9110 section 10.1.5). No version: it would tell a
 // server which defects this program has.
@@ -50,6 +51,7 @@ void ghcli_client_config_default(GHCLI_ClientConfig * config) {
     memset(config, 0, sizeof *config);
     ghcli_limits_default(&config->limits);
     ghcli_timeouts_default(&config->timeouts);
+    ghcli_retry_policy_default(&config->retry);
     ghcli_tls_settings_default(&config->tls);
   }
 }
@@ -66,6 +68,10 @@ static int take_apart(GHCLI_Client * c) {
     return 0;
   }
   c->tls = NULL;
+  if (gnio_pool_total_destroy(c->total) != GNIO_OK) {
+    return 0;
+  }
+  c->total = NULL;
   if (c->user_agent != NULL) {
     gcu_allocator_free(c->alloc, c->user_agent);
     c->user_agent = NULL;
@@ -74,6 +80,7 @@ static int take_apart(GHCLI_Client * c) {
   if (c->budget != NULL && gnio_budget_destroy(c->budget) != GNIO_OK) {
     return 0;
   }
+  (void)GCU_MUTEX_DESTROY(c->lock);
   gcu_allocator_free(c->base, c);
   return 1;
 }
@@ -119,7 +126,8 @@ GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
   const size_t agent_len = strlen(agent);
   if (out_client == NULL ||
       ghcli_limits_validate(&config->limits, why) != GHCLI_OK ||
-      ghcli_timeouts_validate(&config->timeouts, why) != GHCLI_OK) {
+      ghcli_timeouts_validate(&config->timeouts, why) != GHCLI_OK ||
+      ghcli_retry_policy_validate(&config->retry, why) != GHCLI_OK) {
     return GHCLI_ERR_INVALID;
   }
   if (!ghttp_field_is_sendable("User-Agent", 10, agent, agent_len)) {
@@ -132,11 +140,16 @@ GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
   if (c == NULL) {
     return GHCLI_ERR_OOM;
   }
+  if (GCU_MUTEX_CREATE(c->lock) != 0) {
+    gcu_allocator_free(base, c);
+    return GHCLI_ERR_OOM;
+  }
   c->base = base;
   gcu_atomic_size_init(&c->request_count, 0);
   gcu_atomic_size_init(&c->connections, 0);
   c->limits = config->limits;
   c->timeouts = config->timeouts;
+  c->retry = config->retry;
   if (config->address_rule != NULL) {
     c->ruled = 1;
     c->rule = *config->address_rule;
@@ -147,7 +160,9 @@ GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
   if (gnio_budget_create(base, c->limits.max_memory_bytes, &c->budget) == GNIO_OK) {
     c->alloc = gnio_budget_allocator(c->budget);
     c->user_agent = gcu_allocator_malloc(c->alloc, agent_len + 1);
-    if (c->user_agent != NULL) {
+    if (c->user_agent != NULL &&
+        gnio_pool_total_create(c->alloc, (size_t)c->limits.max_connections,
+            (size_t)c->limits.max_waiting, &c->total) == GNIO_OK) {
       memcpy(c->user_agent, agent, agent_len + 1);
       result = make_dialer(c, config);
     }
@@ -167,7 +182,10 @@ GHCLI_Result ghcli_client_destroy(GHCLI_Client * client) {
   if (client == NULL) {
     return GHCLI_OK;
   }
-  if (gcu_atomic_size_load(&client->request_count) != 0 ||
+  if (gcu_atomic_size_load(&client->request_count) != 0) {
+    return GHCLI_ERR_REFUSED;
+  }
+  if (!ghcli_lanes_drain(client) ||
       gcu_atomic_size_load(&client->connections) != 0 || !take_apart(client)) {
     return GHCLI_ERR_REFUSED;
   }

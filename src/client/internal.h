@@ -33,18 +33,24 @@
 #include <ghoti.io/http-client/request.h>
 
 #include <ghoti.io/cutil/atomic.h>
+#include <ghoti.io/cutil/mutex.h>
 #include <ghoti.io/net/budget.h>
 #include <ghoti.io/net/clock.h>
 #include <ghoti.io/net/dial.h>
+#include <ghoti.io/net/pool.h>
 
 #include <stddef.h>
 #include <stdint.h>
 
+#include "retry.h"
 #include "tls.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/** The connections of one loop (lane.c). */
+typedef struct GHCLI_Lane GHCLI_Lane;
 
 struct GHCLI_Client {
   const GHCLI_Allocator * base;  ///< Where the client itself is.
@@ -60,7 +66,12 @@ struct GHCLI_Client {
   GNIO_Dialer * dialer;          ///< NULL once it is being destroyed.
   GHCLI_Tls * tls;               ///< NULL without TLS.
   GCU_Atomic_Size request_count; ///< Requests not yet freed.
-  GCU_Atomic_Size connections;   ///< Dials and connections.
+  GCU_Atomic_Size connections;   ///< Links and lanes not yet freed.
+  GHCLI_RetryPolicy retry;
+  GNIO_PoolTotal * total;        ///< What the lanes' pools share.
+  GCU_MUTEX_T lock;
+  GHCLI_Lane * lanes;            ///< Under the lock.
+  GHCLI_RetryBudget retries;     ///< Under the lock.
 };
 
 /** The clock every engine and time limit is on. */

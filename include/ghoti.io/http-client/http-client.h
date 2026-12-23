@@ -37,6 +37,7 @@
 #include <ghoti.io/http-client/libver.h>
 #include <ghoti.io/http-client/limits.h>
 #include <ghoti.io/http-client/request.h>
+#include <ghoti.io/http-client/retry.h>
 #include <ghoti.io/http-client/tls.h>
 #include <ghoti.io/http-client/url.h>
 

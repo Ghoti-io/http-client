@@ -25,18 +25,22 @@
  * line of `name=value`, separated by tabs:
  *
  *     ask [--size N | --stream N] [--expect] [--sum] [--field NAME VALUE]
- *         [--ca FILE] [--cert FILE KEY] [--twice] METHOD URL
+ *         [--ca FILE] [--cert FILE KEY] [--times N] [--pause FROM TO] METHOD URL
  *
  * `--size` sends N octets of a declared length and `--stream` as many without one; both
  * are the text the servers have as a file. `--sum` adds a trailer. The content that comes
  * back is reported by its length and its FNV-1a hash. `--ca` trusts one root, without which
  * nothing is trusted, and `--cert` is a certificate for the URL's origin, all in DER.
- * `--twice` makes the request twice and reports the second.
+ * `--times` makes the request N times, one after another, and reports the last, how many
+ * came to what the first did (`same`), how many went on a connection that was kept
+ * (`reused`), and the most times one was sent (`attempts`). `--pause` waits between them, from
+ * FROM to TO milliseconds, a millisecond longer each time and then from FROM again.
  */
 
 #include <ghoti.io/http-client/http-client.h>
 
 #include <ghoti.io/cutil/loop.h>
+#include <ghoti.io/net/clock.h>
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -198,14 +202,19 @@ int main(int argc, char ** argv) {
   const char * cert = NULL;
   const char * key = NULL;
   int times = 1;
+  int from = 0;
+  int to = 0;
   int i = 1;
   for (; i < argc && strncmp(argv[i], "--", 2) == 0; i++) {
     if (strcmp(argv[i], "--expect") == 0) {
       o.expect_continue = 1;
     } else if (strcmp(argv[i], "--sum") == 0) {
       a.sum = 1;
-    } else if (strcmp(argv[i], "--twice") == 0) {
-      times = 2;
+    } else if (strcmp(argv[i], "--times") == 0 && i + 1 < argc) {
+      times = atoi(argv[++i]);
+    } else if (strcmp(argv[i], "--pause") == 0 && i + 2 < argc) {
+      from = atoi(argv[++i]);
+      to = atoi(argv[++i]);
     } else if (strcmp(argv[i], "--ca") == 0 && i + 1 < argc) {
       ca = argv[++i];
     } else if (strcmp(argv[i], "--cert") == 0 && i + 2 < argc) {
@@ -226,7 +235,7 @@ int main(int argc, char ** argv) {
       break;
     }
   }
-  if (argc - i != 2) {
+  if (argc - i != 2 || times < 1 || from < 0 || to < from) {
     fprintf(stderr, "usage: ask [options] METHOD URL\n");
     return 2;
   }
@@ -240,8 +249,12 @@ int main(int argc, char ** argv) {
   GHCLI_Request * request = NULL;
   o.method = argv[i];
   o.user = &a;
-  o.handler = (GHCLI_RequestHandler){
-      on_interim, on_head, on_content, on_trailers, on_room, on_end};
+  o.handler = (GHCLI_RequestHandler){.on_interim = on_interim,
+      .on_head = on_head,
+      .on_content = on_content,
+      .on_trailers = on_trailers,
+      .on_room = on_room,
+      .on_end = on_end};
   GHCLI_Result r =
       ghcli_url_parse(argv[i + 1], strlen(argv[i + 1]), NULL, &url);
   o.url = url;
@@ -253,7 +266,18 @@ int main(int argc, char ** argv) {
     return 2; // What was made goes with the process.
   }
   const Ask fresh = a;
+  Ask first = a;
+  int same = 0;
+  int reused = 0;
+  int attempts = 0;
   for (int n = 0; n < times; n++) {
+    const uint64_t until = n == 0 ?
+        0 :
+        gnio_clock_monotonic_ms(gnio_clock_system()) +
+            (uint64_t)(from + (n - 1) % (to - from + 1));
+    for (uint64_t now; (now = gnio_clock_monotonic_ms(gnio_clock_system())) < until;) {
+      (void)gcu_loop_run_once(loop, (int)(until - now));
+    }
     a = fresh;
     if ((r = ghcli_request_create(client, &o, &request)) != GHCLI_OK ||
         (r = ghcli_request_start(request, loop)) != GHCLI_OK) {
@@ -264,6 +288,15 @@ int main(int argc, char ** argv) {
       (void)gcu_loop_run_once(loop, 1000);
     }
     ghcli_request_release(request);
+    if (n == 0) {
+      first = a;
+    }
+    same += a.status == first.status && a.end.cause == first.end.cause &&
+        a.bytes == first.bytes && a.hash == first.hash;
+    reused += a.end.reused != 0;
+    if ((int)a.end.attempts > attempts) {
+      attempts = (int)a.end.attempts;
+    }
   }
   while (ghcli_client_destroy(client) != GHCLI_OK) {
     (void)gcu_loop_run_once(loop, 10);
@@ -272,11 +305,12 @@ int main(int argc, char ** argv) {
   ghcli_url_free(url);
   printf("status=%d\tcause=%s\tphase=%s\tprocessed=%d\tbytes=%" PRIu64
          "\thash=%016" PRIx64 "\tinterim=%d\tstopped=%d\tread=%s\tserver=%s"
-         "\ttls=%04x\tresumed=%d\tshown=%d\tfailure=%d\talert=%u\n",
+         "\ttls=%04x\tresumed=%d\tshown=%d\tfailure=%d\talert=%u"
+         "\tsame=%d\treused=%d\tattempts=%d\n",
       a.status, ghcli_cause_string(a.end.cause), ghcli_phase_string(a.end.phase),
       (int)a.end.processed, a.bytes, a.hash, a.interim, a.stopped, a.read, a.server,
       (unsigned)a.end.tls.version, a.end.tls.resumed,
       a.end.tls.client_auth == GTLS_CLIENT_AUTH_AUTHENTICATED,
-      (int)a.end.tls.failure, a.end.tls.alert_received);
+      (int)a.end.tls.failure, a.end.tls.alert_received, same, reused, attempts);
   return 0;
 }

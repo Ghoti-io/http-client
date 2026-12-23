@@ -52,6 +52,8 @@ http {
     root $W/files;
     client_max_body_size 1k;
     location /nothing { return 204; }
+    location /few/ { alias $W/files/; keepalive_requests 7; }
+    location /brief/ { alias $W/files/; keepalive_timeout 100ms; }
     location /moved { return 302 /small.txt; }
     location /close.shtml { ssi on; ssi_types *; chunked_transfer_encoding off; }
   }

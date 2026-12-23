@@ -910,9 +910,10 @@ plant engine-destroy-silent src/engine/engine.c testEngine \
 
 plant engine-destroy-begins src/engine/engine.c testEngine \
   'EngineTest.DestroyingAnEngineEndsWhatIsInProgress @ engine-destroy-begin' \
-    '  e->draining = 1;
-  while (' \
-    '  while ('
+    '  // A handler told of an end may not begin another request here.
+  e->draining = 1;
+' \
+    ''
 
 plant engine-content-short src/engine/engine.c testEngine \
   'EngineTest.ContentHasToAddUpToItsDeclaredLength @ engine-content-short' \
@@ -1271,10 +1272,10 @@ plant client-content-consumed-itself src/client/request.c testClient \
 '
 
 # The end of the connection overtakes octets that wait for room.
-plant client-eof-overtakes-held src/client/request.c testClient \
+plant client-eof-overtakes-held src/client/link.c testClient \
   'Client.WhatArrivedBeforeAResetIsToldFirst @ held-before-eof' \
-    '  if (!r->ended && r->held_len == 0 && r->eof' \
-    '  if (!r->ended && r->eof'
+    '    if (l->held_len == 0 && l->eof' \
+    '    if (l->eof'
 
 # A send tells of room before it says that there was none.
 plant client-room-inside src/client/request.c testClient \
@@ -1283,21 +1284,21 @@ plant client-room-inside src/client/request.c testClient \
     '  } else if (r->sending && r->depth == 0) {'
 
 # localhost is looked up.
-plant client-localhost-looked-up src/client/request.c testClient \
+plant client-localhost-looked-up src/client/link.c testClient \
   'ClientPlaces.LocalhostIsThisMachineWithoutALookup @ localhost-not-asked' \
     '  if (is_localhost(u)) {' \
     '  if (is_localhost(u) && u->port == 0) {'
 
 # A name that only ends in the letters is taken for this machine.
-plant client-localhost-any-suffix src/client/request.c testClient \
+plant client-localhost-any-suffix src/client/link.c testClient \
   'ClientPlaces.LocalhostIsThisMachineWithoutALookup @ localhost-whole-label' \
     '      (len == n || u->host[len - n - 1] == '\''.'\'');' \
     '      len >= n;'
 
 # The address rule never reaches the dial.
-plant client-rule-not-passed src/client/request.c testClient \
+plant client-rule-not-passed src/client/link.c testClient \
   'ClientPlaces.ARuleRefusesWhateverLeadsToThisMachine @ rule-applied' \
-    '  o.address_rule = r->ruled ? &r->rule : NULL;' \
+    '  o.address_rule = route->rule;' \
     '  o.address_rule = NULL;'
 
 # The rule of a request is not applied.
@@ -1321,14 +1322,14 @@ plant client-allow-not-asked src/client/request.c testClient \
 # No timer is set for the time of the whole request.
 plant client-request-untimed src/client/request.c testClient \
   'ClientLimits.EachTimeLimitIsNamed @ request-ms' \
-    '  if (r->conn != NULL && r->total_at < at) {' \
-    '  if (r->conn != NULL && r->total_at < at && at == 0) {'
+    '  const uint64_t at = r->total_at < r->retry_at ?' \
+    '  const uint64_t at = r->total_at < r->retry_at && r->total_at == 0 ?'
 
 # One connection more than the limit.
-plant client-connections-uncapped src/client/request.c testClient \
+plant client-connections-uncapped src/client/client.c testClient \
   'ClientLimits.ConnectionsAreCounted @ connections-capped' \
-    '  if (count_connection(r) > c->limits.max_connections) {' \
-    '  if (count_connection(r) > c->limits.max_connections + 1) {'
+    '(size_t)c->limits.max_connections,' \
+    '(size_t)c->limits.max_connections + 1,'
 
 # The end is told from inside the cancel.
 plant client-cancel-inside src/client/request.c testClient \
@@ -1351,11 +1352,11 @@ plant client-cancel-inside src/client/request.c testClient \
   }
 '
 
-# A canceled request leaves its dial running.
-plant client-dial-not-canceled src/client/request.c testClient \
+# A connection that is no longer wanted leaves its dial running.
+plant client-dial-not-canceled src/client/link.c testClient \
   'ClientCancel.AnywhereItEndsOnceAndNeverInsideTheCall @ dial-canceled' \
     '    (void)gnio_dial_cancel(dial);
-    unref(r);
+    ghcli_link_unref(l);
 ' \
     '    (void)dial;
 '
@@ -1369,9 +1370,8 @@ plant client-release-heard src/client/request.c testClient \
 # A client is destroyed under a request that was not started.
 plant client-destroyed-in-use src/client/client.c testClient \
   'ClientLife.AClientInUseIsNotDestroyed @ client-in-use' \
-    '  if (gcu_atomic_size_load(&client->request_count) != 0 ||
-      gcu' \
-    '  if (gcu'
+    '  if (gcu_atomic_size_load(&client->request_count) != 0) {' \
+    '  if (gcu_atomic_size_load(&client->request_count) == SIZE_MAX) {'
 
 # A User-Agent may split the head.
 plant client-agent-unchecked src/client/client.c testClient \
@@ -1415,10 +1415,144 @@ plant client-fiber-cut-hidden src/client/fiber.c testClient_fiber \
   }
   const size_t n'
 
+# ---- Connections kept, and requests sent again ------------------------------------
+
+# A connection that has served a request says that it takes no more.
+plant pool-never-reused src/client/link.c testClient_pool \
+  'ClientPool.OneConnectionServesRequestAfterRequest @ connection-reused' \
+    ' ? 0 : ghcli_engine_room(l->engine);' \
+    ' ? 0 : ghcli_engine_room(l->engine) * (l->room > 0);'
+
+# Requests for two hosts at one address share a connection.
+plant pool-key-any-host src/client/lane.c testClient_pool \
+  'ClientPool.OnlyWhatGoesToTheSamePlaceByTheSameRuleSharesOne @ key-host' \
+    '  const char * host = u->host;
+  size_t host_len = u->host_len;
+' \
+    '  const char * host = "any.test";
+  size_t host_len = 8;
+'
+
+# A request under an address rule rides on a connection made without one.
+plant pool-key-any-rule src/client/lane.c testClient_pool \
+  'ClientPool.OnlyWhatGoesToTheSamePlaceByTheSameRuleSharesOne @ key-rule' \
+    '  target.partition_len = sizeof partition;' \
+    '  target.partition_len = 0;'
+
+# One connection more to a place than the limit.
+plant pool-key-uncapped src/client/lane.c testClient_pool \
+  'ClientPool.RequestsWaitInTurnForTheOneConnection @ key-capped' \
+    '(size_t)c->limits.max_connections_per_key;' \
+    '(size_t)c->limits.max_connections_per_key + 1;'
+
+# What a server says of how long it keeps a connection is not heard.
+plant pool-keep-alive-unheard src/client/request.c testClient_pool \
+  'ClientPool.AnIdleOneIsClosedInItsTimeOrTheServers @ keep-alive-heard' \
+    '  ghcli_link_heard(r->link, head->fields);
+' \
+    ''
+
+# The pool of a loop that is gone still counts.
+plant pool-lane-counted src/client/lane.c testClient_pool \
+  'ClientPool.ALoopMayGoBeforeItsConnections @ loop-first' \
+    '  (void)gcu_atomic_size_fetch_sub(&c->connections, 1);' \
+    '  (void)gcu_atomic_size_load(&c->connections);'
+
+# A request that may have been acted on is sent again whatever it is.
+plant retry-any-method src/client/retry.c testRetry \
+  'Retry.AnUnclearFailureOnlyOnAKeptConnectionAndOnlyAnIdempotentRequest @ retry-idempotent' \
+    'f->reused && f->idempotent && !s->unclear;' \
+    'f->reused && !s->unclear;'
+plant retry-a-post src/client/request.c testClient_pool \
+  'ClientRetry.APostMayHaveBeenActedOnAndIsNot @ stale-post' \
+    '  f.idempotent = r->idempotent;' \
+    '  f.idempotent = 1;'
+
+# And on a connection that was new, which no server had given up.
+plant retry-on-a-new-one src/client/retry.c testRetry \
+  'Retry.AnUnclearFailureOnlyOnAKeptConnectionAndOnlyAnIdempotentRequest @ retry-reused' \
+    'f->reused && f->idempotent && !s->unclear;' \
+    'f->idempotent && !s->unclear;'
+
+# A retry that failed is retried.
+plant retry-of-a-retry src/client/retry.c testRetry \
+  'Retry.ARetryAfterAnUnclearFailureIsNotRepeated @ retry-of-a-retry' \
+    'f->reused && f->idempotent && !s->unclear;' \
+    'f->reused && f->idempotent;'
+
+# One attempt more than there may be.
+plant retry-too-often src/client/retry.c testRetry \
+  'Retry.ThreeTimesIsTheMost @ retry-attempts' \
+    '  if (s->automatic + 1 < GHCLI_ATTEMPTS_MAX) {' \
+    '  if (s->automatic < GHCLI_ATTEMPTS_MAX) {'
+
+# A policy repeats what is not idempotent.
+plant retry-policy-any-method src/client/retry.c testRetry \
+  'Retry.APolicyRepeatsItsStatusesAsOftenAsItSays @ policy-idempotent' \
+    '  if (f->status != 0 && f->idempotent && f->policy' \
+    '  if (f->status != 0 && f->policy'
+
+# A connection that died unseen fails the request.
+plant retry-never src/client/request.c testClient_pool \
+  'ClientRetry.AGetWhoseKeptConnectionWasClosedIsSentOnANewOne @ stale-get' \
+    '    if (how == GHCLI_RETRY_STOP) {
+      finish(' \
+    '    if (how != GHCLI_RETRY_COUNT) {
+      finish('
+
+# The word of the application that it is to be sent once is not kept.
+plant retry-once-ignored src/client/request.c testClient_pool \
+  'ClientRetry.OnceIsOnce @ once' \
+    '  if (r->once || r->why_cause' \
+    '  if (r->why_cause'
+
+# The retry goes to another connection that was kept as long.
+plant retry-on-an-old-one src/client/request.c testClient_pool \
+  'ClientRetry.TheOtherConnectionIsANewOne @ retry-on-new' \
+    'how == GHCLI_RETRY_NEW ? GNIO_POOL_NEW : GNIO_POOL_ANY' \
+    'how == GHCLI_RETRY_COUNT ? GNIO_POOL_NEW : GNIO_POOL_ANY'
+
+# Content that cannot start over is sent from where it was.
+plant retry-content-from-the-middle src/client/request.c testClient_pool \
+  'ClientRetry.ContentIsSentAgainOnlyFromItsStart @ content-from-start' \
+    '  f.repeatable = !r->sent || r->handler.on_rewind != NULL;' \
+    '  f.repeatable = 1;' \
+    '  if (r->sent) {
+    if (!r' \
+    '  if (r->sent && r->handler.on_rewind != NULL) {
+    if (!r'
+
+# A misdirected request is sent to the same connection again.
+plant retry-misdirected-again src/client/retry.c testClient_pool \
+  'ClientRetry.AMisdirectedRequestIsAskedOnceMoreElsewhere @ misdirected' \
+    '    s->misdirected = 1;
+    return GHCLI_RETRY_NEW;' \
+    '    s->misdirected = 1;
+    return GHCLI_RETRY_AGAIN;'
+
+# The expectation that was refused is sent again.
+plant retry-expect-kept src/client/request.c testClient_pool \
+  'ClientRetry.AServerThatRefusesExpectIsAskedWithoutIt @ expect-dropped' \
+    '    r->ask.expect_continue = 0;' \
+    '    r->ask.expect_continue = 1;'
+
+# The policy of the client is not used.
+plant retry-policy-unused src/client/request.c testClient_pool \
+  'ClientRetry.AStatusIsRepeatedByPolicyOnly @ policy-retry' \
+    '  f.policy = &r->client->retry;' \
+    '  f.policy = NULL;'
+
+# What the server asks for is not waited.
+plant retry-after-unheard src/client/request.c testClient_pool \
+  'ClientRetry.TheServerSaysHowLongToWait @ retry-after' \
+    '    ms += after;
+' \
+    ''
+
 # ---- TLS ------------------------------------------------------------------------
 
 # Every certificate is checked for one name.
-plant client-tls-one-name src/client/request.c testClient_tls \
+plant client-tls-one-name src/client/link.c testClient_tls \
   'ClientTls.TheHostInTheUrlIsTheOneChecked @ tls-host-checked' \
     '  o->tls_host = u->host;
   o->tls_host_len = u->host_len;
@@ -1453,25 +1587,25 @@ plant client-tls-policy-dropped src/client/tls.c testClient_tls \
     ''
 
 # A connection that ends in the handshake is told as a cut response.
-plant client-tls-close-is-a-cut src/client/request.c testClient_tls \
+plant client-tls-close-is-a-cut src/client/link.c testClient_tls \
   'ClientTls.AServerThatDoesNotSpeakItIsToldApart @ tls-closed-in-handshake' \
-    '    } else if (reason == GNIO_END_TLS_FAILED || r->engine == NULL) {
-      fail_tls(r);
+    '  } else if (reason == GNIO_END_TLS_FAILED || (!l->opened && !l->closing)) {
+    fail_tls(l);
 ' \
-    '    } else if (reason == GNIO_END_TLS_FAILED) {
-      fail_tls(r);
-    } else if (r->engine == NULL) {
-      ghcli_request_fail(r, GHCLI_ERR_IO, GHCLI_CAUSE_CUT, NULL);
+    '  } else if (reason == GNIO_END_TLS_FAILED) {
+    fail_tls(l);
+  } else if (!l->opened && !l->closing) {
+    fail(l, GHCLI_ERR_IO, GHCLI_CAUSE_CUT, NULL);
 '
 
 # A connection over TLS that is cut short is taken as a proper end.
-plant client-tls-cut-is-whole src/client/request.c testClient_tls \
+plant client-tls-cut-is-whole src/client/link.c testClient_tls \
   'ClientTls.AConnectionCutShortIsNotTheEndOfTheContent @ tls-cut-short' \
-    '    (void)ghcli_engine_eof(r->engine, ghcli_now_ms(), r->eof == EOF_CLEAN);' \
-    '    (void)ghcli_engine_eof(r->engine, ghcli_now_ms(), r->eof != EOF_NONE);'
+    '      (void)ghcli_engine_eof(l->engine, ghcli_now_ms(), l->eof == EOF_CLEAN);' \
+    '      (void)ghcli_engine_eof(l->engine, ghcli_now_ms(), l->eof != EOF_NONE);'
 
 # The time of a handshake is not named.
-plant client-tls-deadline-unnamed src/client/request.c testClient_tls \
+plant client-tls-deadline-unnamed src/client/link.c testClient_tls \
   'ClientTls.TheHandshakeIsTimedAndCanBeCanceled @ tls-handshake-timed' \
     'GHCLI_CAUSE_TIMEOUT, "handshake_ms");' \
     'GHCLI_CAUSE_TIMEOUT, NULL);'
@@ -1479,8 +1613,8 @@ plant client-tls-deadline-unnamed src/client/request.c testClient_tls \
 # The time of the whole request does not run during a handshake.
 plant client-tls-handshake-untimed src/client/request.c testClient_tls \
   'ClientTls.TheHandshakeIsTimedAndCanBeCanceled @ tls-request-timed' \
-    '  if (r->conn != NULL && r->total_at < at) {' \
-    '  if (r->engine != NULL && r->total_at < at) {'
+    '  const uint64_t at = r->total_at < r->retry_at ?' \
+    '  const uint64_t at = r->link != NULL && r->total_at < r->retry_at ?'
 
 # The versions set are not used.
 plant client-tls-versions-ignored src/client/tls.c testClient_tls \
@@ -1507,10 +1641,10 @@ plant client-identity-everywhere src/client/tls.c testClient_tls \
     '    if (fits(&t->endpoints[i], url) || url != NULL) {'
 
 # A failure of TLS after the handshake is told as a cut response.
-plant client-tls-late-is-a-cut src/client/request.c testClient_tls \
+plant client-tls-late-is-a-cut src/client/link.c testClient_tls \
   'ClientIdentity.OneTheServerRefusesIsToldAsSuch @ tls-fails-late' \
-    '    } else if (reason == GNIO_END_TLS_FAILED || r->engine == NULL) {' \
-    '    } else if (r->engine == NULL) {'
+    '  } else if (reason == GNIO_END_TLS_FAILED || (!l->opened && !l->closing)) {' \
+    '  } else if (!l->opened && !l->closing) {'
 
 # A server cannot ask for a certificate after the handshake.
 plant client-identity-not-later src/client/tls.c testClient_tls \
@@ -1553,12 +1687,10 @@ plant client-fetch-past-the-handshake src/client/tls.c testClient_tls \
     '  if (s->revocation_fetch.fetch_ms > with->handshake_ms) {'
 
 # Sessions are kept and not offered.
-plant client-session-unused src/client/request.c testClient_tls \
+plant client-session-unused src/client/link.c testClient_tls \
   'ClientSessions.TheNextConnectionResumes @ session-resumed' \
-    '  o->session = all == NULL ? NULL
-' \
-    '  o->session = all != NULL || all == NULL ? NULL
-'
+    '    o.session = session;' \
+    '    o.session = NULL;'
 
 # A session is kept for a port, whatever the host.
 plant client-session-any-host src/client/sessions.c testClient_tls \
@@ -1616,9 +1748,9 @@ plant client-session-unbounded src/client/sessions.c testClient_tls \
     '  if (s->count == SIZE_MAX) {'
 
 # Sessions outlive a failure of their origin's TLS.
-plant client-session-kept-on-failure src/client/request.c testClient_tls \
+plant client-session-kept-on-failure src/client/link.c testClient_tls \
   'ClientSessions.OfAnOriginWhoseTlsFailsAreForgotten @ session-forgotten' \
-    '    ghcli_sessions_forget(all, r->endpoint, r->url);' \
+    '    ghcli_sessions_forget(all, l->tls_number, l->url);' \
     '    (void)ghcli_sessions_count(all);'
 
 # The fetcher is made and not used.
