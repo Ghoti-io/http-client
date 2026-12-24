@@ -92,6 +92,7 @@ typedef struct H2 {
   uint64_t wrote_ms; // Output was written, or began to wait.
   uint64_t heard_ms; // Octets arrived.
   uint64_t checked_ms;
+  uint64_t freed_ms; // A stream last ended.
 } H2;
 
 static H2 * of(const GHCLI_Engine * e) {
@@ -129,6 +130,9 @@ static void forget(GHCLI_Engine * e, Exchange * x) {
   unlink_it(h, x);
   h->count--;
   h->unsent -= x->ask != NULL;
+  if (x->ask == NULL) {
+    h->freed_ms = e->now_ms;
+  }
   x->stream->state = NULL;
   ghttp_request_destroy(x->ask);
   ghttp_buffer_destroy(x->content);
@@ -755,6 +759,15 @@ static uint64_t waiting_until(
     if (x->upgrade && !of(e)->settled) {
       *out_setting = "response_head_ms";
       return later(x->asked_ms, e->timeouts.response_head_ms);
+    }
+    // With no stream open and no PING out, there is none ahead to have a time:
+    // the server allows no stream (RFC 9113 section 6.5.2 lets it, for a
+    // while), and the wait for one has its own.
+    const H2 * h = of(e);
+    if (h->unsent == h->count && !h->checking) {
+      *out_setting = "response_head_ms";
+      return later(x->asked_ms > h->freed_ms ? x->asked_ms : h->freed_ms,
+          e->timeouts.response_head_ms);
     }
     return GHCLI_NO_DEADLINE;
   }

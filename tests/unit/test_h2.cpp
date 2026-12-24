@@ -413,6 +413,31 @@ TEST(H2Streams, AsManyAsTheServerTakes) {
   EXPECT_EQ(w.Room(), 1u);
 }
 
+// RFC 9113 section 6.5.2: a server may allow no stream for a while. Nothing is
+// ahead of the request that waits, so its wait has a time of its own.
+TEST(H2Streams, AServerThatAllowsNoneIsNotWaitedForForever) {
+  Wire w;
+  w.Run();
+  // Long quiet, so the request waits for a PING; meanwhile the server says none.
+  w.now += GHCLI_H2_CHECK_AFTER_MS;
+  Told a;
+  ASSERT_EQ(w.Begin(a), GHCLI_OK);
+  w.Feed(std::string("\x00\x00\x06\x04\x00\x00\x00\x00\x00"
+                     "\x00\x03\x00\x00\x00\x00",
+      15));
+  w.Feed(std::string("\x00\x00\x08\x06\x01\x00\x00\x00\x00", 9) +
+      std::string(8, '\0'));
+  EXPECT_EQ(a.ends, 0);
+  size_t n = 0;
+  while ((void)ghcli_engine_output(w.e, &n), n > 0) {
+    ASSERT_EQ(ghcli_engine_output_consume(w.e, w.now, n), GHCLI_OK);
+  }
+  w.Wait(w.timeouts.response_head_ms);
+  EXPECT_EQ(a.end.cause, GHCLI_CAUSE_TIMEOUT) << "[check: h2-no-place-timed]";
+  EXPECT_STREQ(a.end.setting, "response_head_ms");
+  EXPECT_EQ(a.end.processed, GHCLI_PROCESSED_NO);
+}
+
 TEST(H2Streams, AWindowThatStaysShutEndsOnlyItsOwn) {
   Wire w([](Wire & x) { x.server_limits.manual_flow_control = 1; });
   w.Run();
@@ -755,7 +780,9 @@ TEST(H2Tunnel, IsNotAskedOfAServerThatDoesNotSaySo) {
 
 TEST(H2Tunnel, AServerThatNeverSaysAnythingIsNotWaitedForForever) {
   Wire w;
-  Told t;
+  Told get, t;
+  // Another request is open, so the tunnel's time is its own.
+  ASSERT_EQ(w.Begin(get), GHCLI_OK);
   ASSERT_EQ(w.Begin(t, told::Upgrade(true)), GHCLI_OK);
   w.Out();
   w.Wait(w.timeouts.response_head_ms);

@@ -829,6 +829,12 @@ plant fuzz-h1-twice src/engine/h1.c fuzz-replay \
 
 # ---- What the fuzz harness of the HTTP/2 engine checks ------------------------
 
+# A request that waits for a stream where the server allows none, waiting for ever.
+plant h2-no-place-untimed src/engine/h2.c testH2 \
+  'H2Streams.AServerThatAllowsNoneIsNotWaitedForForever @ h2-no-place-timed' \
+  '    if (h->unsent == h->count && !h->checking) {' \
+  '    if (0) {'
+
 plant fuzz-h2-content-astray src/engine/h2.c fuzz-replay \
   'the reports are in order' \
     '  while (x != NULL && (x->ask != NULL || x->id != id)) {' \
