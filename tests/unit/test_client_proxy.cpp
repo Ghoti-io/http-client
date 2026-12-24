@@ -21,6 +21,7 @@
 #include "../../src/client/internal.h"
 #include "client_world.h"
 #include "counting_allocator.h"
+#include "environment.h"
 #include "proxy_side.h"
 
 using namespace page;
@@ -754,14 +755,14 @@ TEST(ClientProxyRule, TheEnvironmentIsNotReadUnasked) {
 #ifdef _WIN32
   _putenv_s("http_proxy", "http://127.0.0.1:1");
 #else
-  setenv("http_proxy", "http://127.0.0.1:1", 1);
+  (void)set_environment("http_proxy", "http://127.0.0.1:1");
 #endif
   Client c(loop);
   EXPECT_EQ(Ran(c, server.url("/")).sum(), "200 hello");
 #ifdef _WIN32
   _putenv_s("http_proxy", "");
 #else
-  unsetenv("http_proxy");
+  (void)set_environment("http_proxy", nullptr);
 #endif
 }
 

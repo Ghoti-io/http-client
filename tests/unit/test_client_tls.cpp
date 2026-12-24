@@ -19,6 +19,7 @@
 
 #include "client_world.h"
 #include "counting_allocator.h"
+#include "environment.h"
 #include "tls_side.h"
 
 #include "../../src/client/internal.h"
@@ -178,7 +179,10 @@ TEST(ClientTls, EachBadCertificateHasItsCauseAndNothingIsSent) {
 }
 
 TEST(ClientTls, TheSystemsRootsAreTheDefault) {
-  ASSERT_EQ(setenv("SSL_CERT_FILE", "tests/data/tls/root.der", 1), 0);
+#ifdef _WIN32
+  GTEST_SKIP() << "the system's roots are Windows's own store, which no variable names";
+#endif
+  ASSERT_EQ(set_environment("SSL_CERT_FILE", "tests/data/tls/root.der"), 0);
   {
     Site site("server");
     GHCLI_ClientConfig cfg;
@@ -189,14 +193,14 @@ TEST(ClientTls, TheSystemsRootsAreTheDefault) {
     EXPECT_EQ(t.why(), "none receiving 2 -");
   }
   // A file without one certificate is a system without roots.
-  ASSERT_EQ(setenv("SSL_CERT_FILE", "/dev/null", 1), 0);
+  ASSERT_EQ(set_environment("SSL_CERT_FILE", "/dev/null"), 0);
   GHCLI_Client * c = nullptr;
   const char * problem = nullptr;
   const GHCLI_Result r = ghcli_client_create(nullptr, &c, &problem);
   EXPECT_EQ(r, GHCLI_ERR_IO) << "[check: tls-no-roots]";
   EXPECT_NE(problem, nullptr);
   EXPECT_EQ(ghcli_client_destroy(c), GHCLI_OK);
-  ASSERT_EQ(unsetenv("SSL_CERT_FILE"), 0);
+  ASSERT_EQ(set_environment("SSL_CERT_FILE", nullptr), 0);
 }
 
 TEST(ClientTls, TheApplicationMayRefuseAServer) {

@@ -176,7 +176,10 @@ TEST(ClientDecode, WhatIsNotReadIsNotDecoded) {
   ASSERT_TRUE(loop.until([&] { return t.held >= 65536; }));
   loop.run_for(100);
   EXPECT_EQ(t.held, 65536u) << "[check: decoded-held-back]";
+#ifndef _WIN32
+  // Windows's loopback may take the whole response into its own buffers.
   EXPECT_FALSE(s.peers.at(0).pending.empty()) << "the server has to wait";
+#endif
   EXPECT_EQ(ghcli_request_consume(t.r, 65537), GHCLI_ERR_INVALID)
       << "[check: decoded-consume-more]";
   // From outside of any callback, a little at a time.

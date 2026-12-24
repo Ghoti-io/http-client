@@ -260,6 +260,10 @@ DEP_PCS := $(foreach d,$(DEPS),ghoti.io-$(d)$(BRANCH))
 $(foreach pc,$(DEP_PCS),$(if $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --exists $(pc) 2>/dev/null && echo yes),,$(if $(SKIP_DEP_CHECK),,$(error $(pc) was not found by pkg-config. Build and install the suite's libraries in dependency order into a local prefix (the suite repository's install.sh does it), then pass the same PREFIX here - or point PKG_CONFIG_PATH at the directory holding its .pc file. There is deliberately no sibling-checkout fallback.))))
 DEP_CFLAGS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --cflags $(DEP_PCS) 2>/dev/null)
 DEP_LIBS := $(shell PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs $(DEP_PCS) 2>/dev/null)
+ifeq ($(OS_NAME), Windows)
+# Winsock, after everything that calls it: the tests' servers use it directly.
+DEP_LIBS += -lws2_32
+endif
 INCLUDE += $(DEP_CFLAGS)
 
 SOURCES := $(shell find src -type f -name '*.c')

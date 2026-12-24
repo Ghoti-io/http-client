@@ -289,6 +289,10 @@ TEST(ClientFiberWs, TheServersEndComesAfterWhatItSaid) {
   });
 }
 
+#else
+TEST(ClientFiber, NeedsFibers) {
+  GTEST_SKIP() << "this build lacks fibers or a loop";
+}
 #endif
 
 int main(int argc, char ** argv) {

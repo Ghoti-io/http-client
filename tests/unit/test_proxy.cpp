@@ -19,6 +19,7 @@
 #include "../../src/auth/auth.h"
 #include "../../src/proxy/proxy.h"
 #include "counting_allocator.h"
+#include "../environment.h"
 
 namespace {
 
@@ -105,15 +106,7 @@ struct Rules {
 // The variables, all of which are gone afterwards.
 struct Environment {
   static void set(const char * name, const char * value) {
-#ifdef _WIN32
-    _putenv_s(name, value ? value : "");
-#else
-    if (value) {
-      setenv(name, value, 1);
-    } else {
-      unsetenv(name);
-    }
-#endif
+    (void)set_environment(name, value);
   }
   Environment() {
     clear();

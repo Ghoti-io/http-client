@@ -51,7 +51,7 @@ struct Chain {
 struct Proxy {
   // The connection onward.
   struct Far {
-    Peer * near = nullptr;
+    Peer * ours = nullptr;
     GNIO_Conn * conn = nullptr;
     std::string pending;
     bool finish = false;
@@ -78,7 +78,7 @@ struct Proxy {
   struct State {
     std::string in; // not yet understood
     int step = 0;   // of SOCKS5
-    Far * far = nullptr;
+    Far * onward = nullptr;
   };
 
   Loop & loop;
@@ -105,10 +105,10 @@ struct Proxy {
     gnio_dialer_config_default(&c);
     EXPECT_EQ(gnio_dialer_create(&c, &dialer), GNIO_OK);
     server.on_over = [this](Peer & p) {
-      Far * far = states[&p].far;
-      if (far) {
-        far->finish = true;
-        far->flush();
+      Far * onward = states[&p].onward;
+      if (onward) {
+        onward->finish = true;
+        onward->flush();
       }
     };
   }
@@ -155,7 +155,7 @@ struct Proxy {
     State & s = states[&p];
     s.in += p.seen.substr(static_cast<size_t>(p.stage));
     p.stage = static_cast<int>(p.seen.size());
-    if (s.far) {
+    if (s.onward) {
       carry(s);
     } else if (socks) {
       while (step(p, s)) {
@@ -166,9 +166,9 @@ struct Proxy {
   }
   void carry(State & s) {
     carried += s.in;
-    s.far->pending += s.in;
+    s.onward->pending += s.in;
     s.in.clear();
-    s.far->flush();
+    s.onward->flush();
   }
   void requests(Peer & p, State & s) {
     for (;;) {
@@ -259,31 +259,31 @@ struct Proxy {
                   at == places.end() ? static_cast<uint16_t>(port) : at->second),
         GCU_SOCKET_OK);
     fars.emplace_back();
-    fars.back().near = &p;
-    s.far = &fars.back();
+    fars.back().ours = &p;
+    s.onward = &fars.back();
     p.write(answer);
     GNIO_DialOptions o;
     std::memset(&o, 0, sizeof o);
-    o.ctx = o.user = s.far;
+    o.ctx = o.user = s.onward;
     o.handler.on_open = [](GNIO_Conn * conn, void * x) {
       static_cast<Far *>(x)->conn = conn;
       static_cast<Far *>(x)->flush();
     };
     o.handler.on_data = [](GNIO_Conn *, void * x, const uint8_t * d, size_t n) {
-      static_cast<Far *>(x)->near->write(std::string(reinterpret_cast<const char *>(d), n));
+      static_cast<Far *>(x)->ours->write(std::string(reinterpret_cast<const char *>(d), n));
     };
-    o.handler.on_read_eof = [](GNIO_Conn *, void * x) { static_cast<Far *>(x)->near->close(); };
+    o.handler.on_read_eof = [](GNIO_Conn *, void * x) { static_cast<Far *>(x)->ours->close(); };
     o.handler.on_drain = [](GNIO_Conn *, void * x) { static_cast<Far *>(x)->flush(); };
     o.handler.on_end = [](GNIO_Conn * conn, void * x, GNIO_EndReason) {
       Far * f = static_cast<Far *>(x);
       f->conn = nullptr;
       f->over = true;
-      f->near->close();
+      f->ours->close();
       gnio_conn_destroy(conn);
     };
     o.on_dialed = [](void * x, GNIO_Dial *, GNIO_Result r, GNIO_Conn *, const GNIO_DialReport *) {
       if (r != GNIO_OK) {
-        static_cast<Far *>(x)->near->close();
+        static_cast<Far *>(x)->ours->close();
       }
     };
     GNIO_Dial * dial = nullptr;
