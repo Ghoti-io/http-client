@@ -692,19 +692,24 @@ TEST(ClientCancel, FromAnotherThread) {
 
 TEST(ClientLife, AClientInUseIsNotDestroyed) {
   Loop loop;
-  Server s(loop, [](Peer &) {});
+  Server s(loop, always(HELLO));
   Client c(loop);
   Url u(s.url("/"));
-  Told t;
+  Told first, t;
+  first.start(c, first.options(u));
+  ASSERT_TRUE(first.finish(loop));
+  first.release();
   GHCLI_RequestOptions o = t.options(u);
   ASSERT_EQ(ghcli_request_create(c.c, &o, &t.r), GHCLI_OK);
   EXPECT_EQ(ghcli_client_destroy(c.c), GHCLI_ERR_REFUSED);
+  loop.run_for(20);
+  // The refusal took nothing apart: the connection that was kept is still the one used.
   ASSERT_EQ(ghcli_request_start(t.r, loop.gcu), GHCLI_OK);
-  // The refusal took nothing apart.
-  ASSERT_TRUE(loop.until([&] { return !s.peers.empty(); }))
-      << "[check: client-in-use]";
-  t.release();
+  ASSERT_TRUE(t.finish(loop));
+  EXPECT_EQ(t.status, 200);
+  EXPECT_EQ(s.peers.size(), 1u) << "[check: client-in-use]";
   EXPECT_EQ(ghcli_client_destroy(c.c), GHCLI_ERR_REFUSED);
+  t.release();
   EXPECT_EQ(ghcli_client_destroy(nullptr), GHCLI_OK);
 }
 
