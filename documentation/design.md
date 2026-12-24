@@ -512,7 +512,9 @@ asking: one with credentials or a cookie, or on a session made with a client cer
 **The engine exists before the connection is open.** The session says which protocol the
 server chose last time, and the request is written for that one. What `tls` takes early is
 kept until the handshake says what became of it. Refused, it is written again as ordinary
-data on the same connection. If the server now chooses another protocol, the bytes are
+data on the same connection. The request has to reach the new connection before the server's
+answer is read, so the pool is served at once (`gnio_pool_serve`) and not on the loop's next
+turn. If the server now chooses another protocol, the bytes are
 wrong for it: the connection is closed and the request sent again, the handshake first.
 
 **425 (Too Early)** is answered by sending the request again after the handshake

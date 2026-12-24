@@ -113,7 +113,11 @@ static GNIO_Result on_connect(void * user, GNIO_PoolPlace * place,
     const GNIO_PoolTarget * target, void * wait_user) {
   (void)target; // It was made from the route.
   GHCLI_Lane * lane = user;
-  return ghcli_link_open(lane->set, lane->loop, place, wait_user);
+  const GNIO_Result r = ghcli_link_open(lane->set, lane->loop, place, wait_user);
+  if (r == GNIO_OK) {
+    ((GHCLI_Link *)gnio_pool_place_data(place))->pool = lane->pool;
+  }
+  return r;
 }
 
 static void on_close(void * user, GNIO_PoolPlace * place, GNIO_PoolClose why) {

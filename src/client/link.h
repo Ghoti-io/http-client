@@ -83,6 +83,7 @@ typedef struct GHCLI_Link {
   GHCLI_Settings * set; ///< Held: what it was made with.
   GCU_Loop * loop;
   GNIO_PoolPlace * place;
+  GNIO_Pool * pool; // the place's, for as long as the link has the place
   size_t refs;
 
   // Which.

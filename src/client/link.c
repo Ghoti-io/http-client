@@ -780,6 +780,9 @@ static void on_dialed(void * user, GNIO_Dial * dial, GNIO_Result result,
       l->opened = 1;
       l->room = 1;
       (void)gnio_pool_opened(l->place, l->room);
+      // The request is wanted now: after a turn of the loop the server may have
+      // answered, and nothing goes early once its answer has been read.
+      (void)gnio_pool_serve(l->pool);
     }
   } else {
     fail_dial(l, result, report);
