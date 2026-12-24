@@ -522,10 +522,8 @@ wrong for it: the connection is closed and the request sent again, the handshake
 on a session that permits none, goes after the handshake without being told apart.
 `GHCLI_Attempt.early` says that some of a request went early.
 
-**The offer is made whether or not anything goes early.** `tls` offers early data on every
-resumption that permits it, so a connection made for a request that may not go early can
-still be told "accepted" with nothing sent. A server that judges by the bytes, as
-RFC 8470 has it, is not affected.
+**The offer is made only for a request that may go early**, so a server is never told that
+early data was accepted on a connection for one that may not, or that answered 425 before.
 
 ## Redirects
 

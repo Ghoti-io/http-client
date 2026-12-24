@@ -4311,6 +4311,11 @@ plant early-other-protocol src/client/link.c testClient_h2 \
     '!settle_protocol(l, conn) || l->protocol != spoke' \
     '!settle_protocol(l, conn)'
 
+plant early-offer src/client/link.c testClient_early \
+  'ClientEarly.IsOnlyForWhatAsksAndMayBeSaidTwice @ early-offer' \
+    'o.offer_early_data = session != NULL && l->early;' \
+    'o.offer_early_data = session != NULL;'
+
 plant early-425 src/client/request.c testClient_early \
   'ClientEarly.TooEarlyIsAnsweredByAskingAgainAfterTheHandshake @ early-425' \
     'head->status == 425 && r->sent_early' \

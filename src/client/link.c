@@ -966,6 +966,8 @@ static GNIO_Result start_dial(GHCLI_Link * l) {
         all, l->tls_number, l->url, gnio_clock_unix_s(gnio_clock_system()));
   }
   o.session = session;
+  // Only for a request that may go early: nothing else would use the offer.
+  o.offer_early_data = session != NULL && l->early;
   l->early_protocol = GHCLI_PROTOCOL_ANY;
   GTLS_SessionInfo info;
   if (l->early && session != NULL &&

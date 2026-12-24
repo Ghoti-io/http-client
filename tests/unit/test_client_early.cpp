@@ -190,7 +190,8 @@ TEST(ClientEarly, IsOnlyForWhatAsksAndMayBeSaidTwice) {
     ASSERT_EQ(site.early.size(), 2u);
     ASSERT_EQ(v.sent.size(), 1u);
     EXPECT_EQ(v.sent[0].early, k.goes) << "[check: early-eligible]";
-    EXPECT_EQ(site.early[1] == GTLS_EARLY_ACCEPTED && v.sent[0].early, k.goes);
+    EXPECT_EQ(site.early[1], k.goes ? GTLS_EARLY_ACCEPTED : GTLS_EARLY_NONE)
+        << "[check: early-offer]";
   }
 }
 
