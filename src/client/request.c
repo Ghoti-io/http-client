@@ -252,7 +252,8 @@ static void attempt_over(
       .processed = processed,
       .status = r->status,
       .reused = sent && r->reused,
-      .timing = r->timing};
+      .timing = r->timing,
+      .early = sent && r->early_went};
   told.timing.total_ms = so_long(r);
   r->handler.on_attempt(r->user, r, &told);
 }
@@ -838,6 +839,41 @@ static int set_tunnel_route(GHCLI_Request * r, GNIO_PoolUse * use) {
 }
 
 // Wait for a connection.
+static int has_field(const GHCLI_EngineRequest * q, const char * name) {
+  for (size_t i = 0; i < q->field_count; i++) {
+    if (is_named(&(GHCLI_Field){.name = q->fields[i].name,
+                     .name_len = q->fields[i].name_len},
+            name)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int says_who(const GHCLI_EngineRequest * q) {
+  return has_field(q, "authorization") || has_field(q, "cookie") ||
+      has_field(q, "proxy-authorization");
+}
+
+// Whether what goes this time may go before the handshake is over: a safe method (RFC 9110
+// section 9.2.1) without content, straight to an `https:` server.
+static int may_go_early(const GHCLI_Request * r) {
+  static const char * const safe[] = {"GET", "HEAD", "OPTIONS", "TRACE"};
+  if (r->early == GHCLI_EARLY_NEVER || r->no_early || r->tunnel != NULL ||
+      r->route.forward || r->url->scheme != GHCLI_SCHEME_HTTPS ||
+      r->ask.content != GHCLI_ENGINE_CONTENT_NONE ||
+      (r->early != GHCLI_EARLY_ALWAYS && says_who(&r->ask))) {
+    return 0;
+  }
+  for (size_t i = 0; i < sizeof safe / sizeof *safe; i++) {
+    if (r->ask.method_len == strlen(safe[i]) &&
+        memcmp(r->ask.method, safe[i], r->ask.method_len) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static void attempt(GHCLI_Request * r, GNIO_PoolUse use) {
   if (is_insecure(r)) {
     return;
@@ -852,6 +888,9 @@ static void attempt(GHCLI_Request * r, GNIO_PoolUse use) {
   if (r->tunnel != NULL && !set_tunnel_route(r, &use)) {
     return;
   }
+  r->sent_early = 0;
+  r->early_went = 0;
+  r->route.early = may_go_early(r);
   switch (ghcli_lane_acquire(
       r->set, r->loop, &r->route, use, on_ready, r, &r->wait)) {
   case GNIO_OK:
@@ -1222,6 +1261,14 @@ static void tell_head(void * user, const GHCLI_EngineHead * head) {
   }
   r->phase = GHCLI_PHASE_RECEIVING;
   ghcli_link_heard(r->link, head->fields);
+  if (head->status == 425 && r->sent_early) {
+    // Too Early (RFC 8470 section 5.2): it did nothing, and goes after a handshake.
+    r->no_early = 1;
+    r->plan = GHCLI_RETRY_AGAIN;
+    (void)ghcli_engine_cancel(&r->stream, ghcli_now_ms());
+    leave(r);
+    return;
+  }
   if (head->status == 407 && r->route.forward) {
     if (r->why_cause == GHCLI_CAUSE_NONE && heard(r)) {
       answer_proxy(r, head);
@@ -1353,6 +1400,14 @@ static void tell_end(void * user, const GHCLI_EngineEnd * end) {
   GHCLI_Link * l = r->link;
   note(r, l);
   r->link = NULL;
+  r->early_went = r->sent_early && l != NULL && l->wrote_early;
+  // The server took up another version of HTTP than what went early was written in, or
+  // could not be sent it again: it goes anew, after a handshake.
+  if (r->sent_early && l != NULL && l->early_lost && r->status == 0 && r->plan == GHCLI_RETRY_STOP &&
+      r->why_cause == GHCLI_CAUSE_NONE) {
+    r->no_early = 1;
+    r->plan = GHCLI_RETRY_AGAIN;
+  }
   ghcli_link_done(l);
   // Given up for what the response said, it did not fail.
   const int moved_on = r->dropped || r->plan != GHCLI_RETRY_STOP || r->next.to != NULL;
@@ -1601,17 +1656,6 @@ static int say_cookies(GHCLI_Request * r, char ** out_value, size_t * out_len) {
   return 1;
 }
 
-static int has_field(const GHCLI_EngineRequest * q, const char * name) {
-  for (size_t i = 0; i < q->field_count; i++) {
-    if (is_named(&(GHCLI_Field){.name = q->fields[i].name,
-                     .name_len = q->fields[i].name_len},
-            name)) {
-      return 1;
-    }
-  }
-  return 0;
-}
-
 // Add what the application says of the trace, after the fields that @p q has. 0 when a value
 // is none, and the request is to fail.
 static int say_trace(
@@ -1695,6 +1739,12 @@ static void start_on(GHCLI_Request * r, GHCLI_Link * l) {
   r->timing.dial_ms = r->reused ? 0 : l->report.duration_ms;
   r->timing.tls_ms = r->reused ? 0 : l->tls_ms;
   r->phase = GHCLI_PHASE_SENDING;
+  // What has been added for this time may say who is asking, though the request did not.
+  if (l->writing_early && may_go_early(r) &&
+      (r->early == GHCLI_EARLY_ALWAYS || (!says_who(&q) && !l->early_identified))) {
+    l->early_allowed = 1;
+    r->sent_early = 1;
+  }
   const GHCLI_Result begun = ghcli_link_begin(l, &r->stream, &HANDLER, r, &q);
   if (cookies != NULL) {
     (void)gsec_wipe(cookies, cookies_len);
@@ -2218,6 +2268,7 @@ static int options_are_whole(const GHCLI_RequestOptions * o) {
   if (o == NULL || o->url == NULL || o->handler.on_end == NULL ||
       (o->fields == NULL && o->field_count != 0) ||
       (unsigned)o->protocol > GHCLI_PROTOCOL_HTTP2 ||
+      (unsigned)o->early_data > GHCLI_EARLY_ALWAYS ||
       o->field_count >= SIZE_MAX / sizeof(GHCLI_EngineField) / 2) {
     return 0;
   }
@@ -2278,6 +2329,7 @@ static GHCLI_Result prepare(GHCLI_Request * r, const GHCLI_RequestOptions * o) {
   r->idempotent =
       o->idempotent || ghcli_method_is_idempotent(q->method, q->method_len);
   r->route.protocol = r->protocol;
+  r->early = o->early_data;
   // A tunnel is not an exchange, and HTTP/1.1's engine refuses it too.
   const int tunnel = q->method_len == 7 && memcmp(q->method, "CONNECT", 7) == 0;
   return tunnel || !ghcli_engine_request_is_good(q) ? GHCLI_ERR_INVALID : GHCLI_OK;

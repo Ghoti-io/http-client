@@ -93,6 +93,10 @@ struct GHCLI_Request {
   size_t body_len;
   int streams;          // content comes from the application
   int idempotent;
+  GHCLI_EarlyData early; // whether it may go before the handshake is over,
+  int sent_early;        // whether this time it was let,
+  int early_went;        // and whether some of it did;
+  int no_early;          // never again, after what became of it once
   int once;
   GHCLI_Protocol protocol;
   GHCLI_RedirectPolicy redirect;

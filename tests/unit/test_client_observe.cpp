@@ -398,7 +398,8 @@ TEST(Drain, WhatWasSentIsCanceledAtTheDeadline) {
                 client.c, 150, [](void * n) { ++*static_cast<int *>(n); }, &done),
       GHCLI_OK);
   ASSERT_TRUE(told.finish(loop)) << "[check: drain-deadline]";
-  EXPECT_GE(std::chrono::steady_clock::now() - from, std::chrono::milliseconds(150));
+  // The deadline is counted in whole milliseconds, so it may come one early.
+  EXPECT_GE(std::chrono::steady_clock::now() - from, std::chrono::milliseconds(149));
   EXPECT_EQ(told.end.cause, GHCLI_CAUSE_DRAINING) << told.why();
   EXPECT_EQ(told.end.processed, GHCLI_PROCESSED_MAYBE);
   EXPECT_EQ(done, 1);

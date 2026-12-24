@@ -500,6 +500,31 @@ application streams can be only if its `on_rewind` goes back to the start.
 though interim responses are told as they come. `processed` in the end is the worst of all
 attempts, so a request that may have been acted on is never told as one that was not.
 
+## Early data
+
+A request may go in the first flight of a resumed TLS 1.3 connection, before the
+handshake is over (RFC 8446 section 2.3). Whoever records it can send it again, so it is
+off unless a request asks (`early_data`), and even then only for a safe method without
+content, to an `https:` server that is not reached by handing the request to a proxy
+(RFC 8470 section 4). `GHCLI_EARLY_ANONYMOUS` also keeps back a request that says who is
+asking: one with credentials or a cookie, or on a session made with a client certificate.
+
+**The engine exists before the connection is open.** The session says which protocol the
+server chose last time, and the request is written for that one. What `tls` takes early is
+kept until the handshake says what became of it. Refused, it is written again as ordinary
+data on the same connection. If the server now chooses another protocol, the bytes are
+wrong for it: the connection is closed and the request sent again, the handshake first.
+
+**425 (Too Early)** is answered by sending the request again after the handshake
+(RFC 8470 section 5.2), once. A request with no room in the server's early allowance, or
+on a session that permits none, goes after the handshake without being told apart.
+`GHCLI_Attempt.early` says that some of a request went early.
+
+**The offer is made whether or not anything goes early.** `tls` offers early data on every
+resumption that permits it, so a connection made for a request that may not go early can
+still be told "accepted" with nothing sent. A server that judges by the bytes, as
+RFC 8470 has it, is not affected.
+
 ## Redirects
 
 `src/client/redirect.c` decides, from the status, the method, `Location` and the settings, and has

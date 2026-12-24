@@ -73,6 +73,7 @@ void ghcli_link_unref(GHCLI_Link * l) {
     ghcli_engine_destroy(l->engine);
   }
   gcu_allocator_free(c->alloc, l->held);
+  gcu_allocator_free(c->alloc, l->early_copy);
   gcu_allocator_free(c->alloc, l->proxy_content);
   ghttp_headers_destroy(l->proxy_fields);
   ghcli_way_release(l->way);
@@ -164,7 +165,50 @@ static void feed_held(GHCLI_Link * l) {
   }
 }
 
+// Keep what went early: the server may refuse it, and then it is sent again.
+static int keep_early(GHCLI_Link * l, const uint8_t * data, size_t len) {
+  const GHCLI_Allocator * a = l->client->alloc;
+  uint8_t * all = gcu_allocator_realloc(a, l->early_copy, l->early_len + len);
+  if (all == NULL) {
+    return 0;
+  }
+  memcpy(all + l->early_len, data, len);
+  l->early_copy = all;
+  l->early_len += len;
+  return 1;
+}
+
+// While the handshake runs, only what may be replayed goes, and only as much of it as the
+// session permits. What does not waits in the engine.
+static void write_early(GHCLI_Link * l) {
+  while (l->early_allowed && l->conn != NULL && !l->closing) {
+    size_t len = 0;
+    const uint8_t * out = ghcli_engine_output(l->engine, &len);
+    size_t taken = 0;
+    if (len == 0 ||
+        gnio_conn_write_early(l->conn, out, len, &taken) != GNIO_OK || taken == 0) {
+      return;
+    }
+    l->wrote_early = 1;
+    if (!keep_early(l, out, taken)) {
+      fail(l, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);
+      return;
+    }
+    (void)ghcli_engine_output_consume(l->engine, ghcli_now_ms(), taken);
+  }
+}
+
+static void drop_early(GHCLI_Link * l) {
+  gcu_allocator_free(l->client->alloc, l->early_copy);
+  l->early_copy = NULL;
+  l->early_len = 0;
+}
+
 static void write_output(GHCLI_Link * l) {
+  if (l->writing_early) {
+    write_early(l);
+    return;
+  }
   while (l->conn != NULL && !l->closing) {
     size_t len = 0;
     const uint8_t * out = ghcli_engine_output(l->engine, &len);
@@ -215,7 +259,8 @@ static void tell_pool(GHCLI_Link * l) {
       gnio_pool_place_uses(l->place) > 0;
   const size_t room =
       is_dead(l) || l->conn == NULL || retired ? 0 : ghcli_engine_room(l->engine);
-  if (room != l->room) {
+  // Until the handshake is over there is room for the one it was opened for.
+  if (!l->writing_early && room != l->room) {
     l->room = room;
     (void)gnio_pool_set_room(l->place, room);
   }
@@ -419,20 +464,52 @@ static int settle_protocol(GHCLI_Link * l, const GNIO_Conn * conn) {
   return 1;
 }
 
+static GHCLI_Result make_engine(GHCLI_Link * l, GHCLI_Protocol protocol) {
+  return ghcli_engine_create(protocol == GHCLI_PROTOCOL_HTTP2 ? ghcli_engine_h2_ops()
+                                                              : ghcli_engine_h1_ops(),
+      NULL, &l->set->limits, &l->set->timeouts, l->client->alloc, ghcli_now_ms(),
+      &l->engine);
+}
+
+// The handshake of a connection that was in use already is over. What the server did not
+// take is sent again, ahead of everything else, when the version is the one it was written
+// in (RFC 8446 section 4.2.10); when it is not, the connection is of no use.
+static void early_over(GHCLI_Link * l, GNIO_Conn * conn) {
+  l->writing_early = 0;
+  const GHCLI_Protocol spoke = l->early_protocol;
+  GTLS_EarlyStatus status = GTLS_EARLY_NONE;
+  (void)gnio_conn_tls_early_status(conn, &status);
+  l->protocol = GHCLI_PROTOCOL_ANY;
+  if (!settle_protocol(l, conn) || l->protocol != spoke) {
+    l->protocol = spoke;
+    l->early_lost = 1;
+    fail(l, GHCLI_ERR_IO, GHCLI_CAUSE_PROTOCOL, NULL);
+    close_now(l);
+  } else if (status != GTLS_EARLY_ACCEPTED && l->early_len > 0 &&
+      gnio_conn_write(conn, l->early_copy, l->early_len) != GNIO_OK) {
+    l->early_lost = 1;
+    fail(l, GHCLI_ERR_IO, GHCLI_CAUSE_PROTOCOL, NULL);
+    close_now(l);
+  }
+  drop_early(l);
+  l->tls_ms = ghcli_now_ms() - l->dialed_at;
+}
+
 static void on_open(GNIO_Conn * conn, void * ctx) {
   GHCLI_Link * l = ctx;
-  GHCLI_Client * c = l->client;
   ghcli_link_enter(l);
   take_conn(l, conn);
+  if (l->writing_early) {
+    early_over(l, conn);
+    ghcli_link_leave(l);
+    return;
+  }
   if (!settle_protocol(l, conn)) {
     close_now(l);
     ghcli_link_leave(l);
     return;
   }
-  const GHCLI_Result made = ghcli_engine_create(l->protocol == GHCLI_PROTOCOL_HTTP2
-          ? ghcli_engine_h2_ops()
-          : ghcli_engine_h1_ops(),
-      NULL, &l->set->limits, &l->set->timeouts, c->alloc, ghcli_now_ms(), &l->engine);
+  const GHCLI_Result made = make_engine(l, l->protocol);
   if (made != GHCLI_OK) {
     fail(l, made,
         made == GHCLI_ERR_OOM ? GHCLI_CAUSE_MEMORY : GHCLI_CAUSE_INTERNAL, NULL);
@@ -560,7 +637,8 @@ static void on_conn_end(GNIO_Conn * conn, void * ctx, GNIO_EndReason reason) {
     fail(l, GHCLI_ERR_OOM, GHCLI_CAUSE_MEMORY, NULL);
   } else if (reason == GNIO_END_HANDSHAKE_DEADLINE) {
     fail(l, GHCLI_ERR_IO, GHCLI_CAUSE_TIMEOUT, "handshake_ms");
-  } else if (reason == GNIO_END_TLS_FAILED || (!l->opened && !l->closing)) {
+  } else if (reason == GNIO_END_TLS_FAILED ||
+      ((!l->opened || l->writing_early) && !l->closing)) {
     fail_tls(l);
   } else if (l->eof == EOF_NONE) {
     l->eof = EOF_CUT;
@@ -694,6 +772,15 @@ static void on_dialed(void * user, GNIO_Dial * dial, GNIO_Result result,
   if (result == GNIO_OK) {
     l->phase = GHCLI_PHASE_SECURING; // on_open comes after the handshake
     take_conn(l, conn);
+    // What may go early needs an engine now, and the pool gives the one that waits.
+    if (l->early_protocol != GHCLI_PROTOCOL_ANY && l->conn != NULL && !l->opened &&
+        make_engine(l, l->early_protocol) == GHCLI_OK) {
+      l->protocol = l->early_protocol;
+      l->writing_early = 1;
+      l->opened = 1;
+      l->room = 1;
+      (void)gnio_pool_opened(l->place, l->room);
+    }
   } else {
     fail_dial(l, result, report);
   }
@@ -876,6 +963,17 @@ static GNIO_Result start_dial(GHCLI_Link * l) {
         all, l->tls_number, l->url, gnio_clock_unix_s(gnio_clock_system()));
   }
   o.session = session;
+  l->early_protocol = GHCLI_PROTOCOL_ANY;
+  GTLS_SessionInfo info;
+  if (l->early && session != NULL &&
+      gnio_tls_session_info(session, &info) == GNIO_OK && info.max_early_data > 0) {
+    const int two = info.alpn_len == 2 && memcmp(info.alpn, "h2", 2) == 0;
+    const GHCLI_Protocol spoke = two ? GHCLI_PROTOCOL_HTTP2 : GHCLI_PROTOCOL_HTTP1;
+    if (l->protocol == GHCLI_PROTOCOL_ANY || l->protocol == spoke) {
+      l->early_protocol = spoke;
+      l->early_identified = info.client_authenticated;
+    }
+  }
   ref(l);
   l->dials++;
   const GNIO_Result dialed = dial_url(l, &o);
@@ -904,6 +1002,7 @@ GNIO_Result ghcli_link_open(GHCLI_Settings * set, GCU_Loop * loop,
   l->anonymous = route->anonymous;
   l->way = ghcli_way_ref(route->way);
   l->forward = route->forward;
+  l->early = route->early;
   if (route->rule != NULL) {
     l->ruled = 1;
     l->rule = *route->rule;

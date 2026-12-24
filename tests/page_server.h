@@ -65,6 +65,7 @@ struct Peer {
   GNIO_EndReason reason = GNIO_END_OPEN; // why
   std::string name;                      // the server_name it sent
   int certified = 0; // a certificate asked for after the handshake was given
+  size_t early_bytes = 0; // of `seen`, when Server::tells_early
 
   void write(const std::string & s) {
     pending += s;
@@ -129,6 +130,7 @@ struct Server {
   GNIO_Loop * attached = nullptr;
   uint16_t port = 0;
   bool secure;
+  bool tells_early = false; // count what arrives as early data, in Peer::early_bytes
 
   Server(Loop & l, std::function<void(Peer &)> f, const char * ip = "127.0.0.1",
       GNIO_TlsEndpoint * tls = nullptr) :
@@ -145,6 +147,13 @@ struct Server {
       s->peers.emplace_back();
       s->peers.back().server = s;
       *out_ctx = &s->peers.back();
+      if (s->tells_early) {
+        h->on_early_data = [](GNIO_Conn *, void * p, const uint8_t * data, size_t len) {
+          Peer & peer = *static_cast<Peer *>(p);
+          peer.seen.append(reinterpret_cast<const char *>(data), len);
+          peer.early_bytes += len;
+        };
+      }
       h->on_open = [](GNIO_Conn * conn, void * p) {
         Peer & peer = *static_cast<Peer *>(p);
         peer.conn = conn;
@@ -152,6 +161,10 @@ struct Server {
         size_t len = 0;
         if (gnio_conn_tls_server_name(conn, &name, &len) == GTLS_OK && len > 0) {
           peer.name.assign(reinterpret_cast<const char *>(name), len);
+        }
+        // Nothing can be written before this, so what came early is answered now.
+        if (peer.early_bytes > 0) {
+          peer.server->on_data(peer);
         }
       };
       h->on_data = [](GNIO_Conn *, void * p, const uint8_t * data, size_t len) {

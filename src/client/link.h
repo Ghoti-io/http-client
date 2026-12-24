@@ -60,6 +60,7 @@ typedef struct GHCLI_Route {
   GHCLI_Way * way; ///< The proxies to go through; NULL for none. Then there is no `rule`.
   int forward; ///< The last of them is sent the request, to pass it on.
   int tunnel;  ///< A connection of HTTP/1.1 that becomes one: kept apart, with its own cap.
+  int early;   ///< What waits for it may be sent as early data.
 } GHCLI_Route;
 
 /**
@@ -125,6 +126,17 @@ typedef struct GHCLI_Link {
   int paused;
   int eof; ///< One of link.c's Eof.
   int eof_told;
+  // Early data (RFC 8446 section 2.3).
+  int early;           ///< What it was opened for may be sent so.
+  int early_identified; ///< The session it resumes says who the client is.
+  GHCLI_Protocol early_protocol; ///< What the session spoke; ANY when nothing is early.
+  int writing_early;   ///< The handshake is under way, and the engine is there already.
+  int early_allowed;   ///< What was begun meanwhile may go now.
+  int wrote_early;     ///< Some did.
+  int early_lost;      ///< Refused, and it cannot be sent again as it was written.
+  uint8_t * early_copy; ///< What went, until the server has said that it has it.
+  size_t early_len;
+
   uint8_t * held; ///< What the engine did not take of an on_data.
   size_t held_at;
   size_t held_len;

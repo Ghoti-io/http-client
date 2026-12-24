@@ -188,6 +188,9 @@ static GHCLI_Result make_fetcher(GHCLI_Tls * t, const GHCLI_TlsSettings * s,
                              : GHCLI_ERR_INTERNAL;
 }
 
+// As much of a request as is sent before the handshake is over; the session may permit less.
+enum { EARLY_MOST = 16 * 1024 };
+
 // @p id is NULL for the endpoint without one.
 static GHCLI_Result make_endpoint(GHCLI_Tls * t, const GHCLI_TlsSettings * s,
     const GHCLI_TlsIdentity * id, GHCLI_Protocol protocol, Endpoint * e,
@@ -196,6 +199,7 @@ static GHCLI_Result make_endpoint(GHCLI_Tls * t, const GHCLI_TlsSettings * s,
   GTLS_ContextConfig * c = &e->config;
   gtls_context_config_default(c);
   c->versions = s->versions;
+  c->max_early_data = EARLY_MOST; // offered where a session permits it, and asked for
   if (s->suites != NULL) {
     c->suites = s->suites;
     c->suite_count = s->suite_count;

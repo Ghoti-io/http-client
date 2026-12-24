@@ -1896,12 +1896,13 @@ plant client-tls-policy-dropped src/client/tls.c testClient_tls \
 # A connection that ends in the handshake is told as a cut response.
 plant client-tls-close-is-a-cut src/client/link.c testClient_tls \
   'ClientTls.AServerThatDoesNotSpeakItIsToldApart @ tls-closed-in-handshake' \
-    '  } else if (reason == GNIO_END_TLS_FAILED || (!l->opened && !l->closing)) {
+    '  } else if (reason == GNIO_END_TLS_FAILED ||
+      ((!l->opened || l->writing_early) && !l->closing)) {
     fail_tls(l);
 ' \
     '  } else if (reason == GNIO_END_TLS_FAILED) {
     fail_tls(l);
-  } else if (!l->opened && !l->closing) {
+  } else if ((!l->opened || l->writing_early) && !l->closing) {
     fail(l, GHCLI_ERR_IO, GHCLI_CAUSE_CUT, NULL);
 '
 
@@ -1950,8 +1951,8 @@ plant client-identity-everywhere src/client/tls.c testClient_tls \
 # A failure of TLS after the handshake is told as a cut response.
 plant client-tls-late-is-a-cut src/client/link.c testClient_tls \
   'ClientIdentity.OneTheServerRefusesIsToldAsSuch @ tls-fails-late' \
-    '  } else if (reason == GNIO_END_TLS_FAILED || (!l->opened && !l->closing)) {' \
-    '  } else if (!l->opened && !l->closing) {'
+    '  } else if (reason == GNIO_END_TLS_FAILED ||' \
+    '  } else if (0 ||'
 
 # A server cannot ask for a certificate after the handshake.
 plant client-identity-not-later src/client/tls.c testClient_tls \
@@ -4279,6 +4280,49 @@ plant trace-unsendable src/client/request.c testClient_observe \
   'Observe.ATraceThatIsNoFieldValueIsNotSent @ trace-unsendable' \
     '!ghttp_field_is_sendable(names[i], name_len, values[i], len)' \
     'name_len + len == 0'
+
+plant early-sent src/client/link.c testClient_early \
+  'ClientEarly.ARequestGoesBeforeTheHandshakeIsOver @ early-sent' \
+    'gnio_conn_write_early(l->conn, out, len, &taken)' \
+    'gnio_conn_write_early(l->conn, out, 0, &taken)'
+
+plant early-told src/client/request.c testClient_early \
+  'ClientEarly.ARequestGoesBeforeTheHandshakeIsOver @ early-told' \
+    '.early = sent && r->early_went};' \
+    '.early = 0};'
+
+plant early-resent src/client/link.c testClient_early \
+  'ClientEarly.OneThatIsRefusedIsSentAgainOnTheSameConnection @ early-resent' \
+    'status != GTLS_EARLY_ACCEPTED && l->early_len > 0' \
+    'status == GTLS_EARLY_PENDING && l->early_len > 0'
+
+plant early-eligible src/client/request.c testClient_early \
+  'ClientEarly.IsOnlyForWhatAsksAndMayBeSaidTwice @ early-eligible' \
+    'r->ask.content != GHCLI_ENGINE_CONTENT_NONE ||' \
+    'r->ask.content == GHCLI_ENGINE_CONTENT_STREAMED ||'
+
+plant early-h2 src/client/link.c testClient_h2 \
+  'ClientEarlyH2.ItGoesBeforeTheHandshakeAndAgainWhenRefused @ early-h2' \
+    'const int two = info.alpn_len == 2 && memcmp(info.alpn, "h2", 2) == 0;' \
+    'const int two = 0;'
+
+plant early-other-protocol src/client/link.c testClient_h2 \
+  'ClientEarlyH2.AServerThatSpeaksSomethingElseNowIsAskedAgain @ early-other-protocol' \
+    '!settle_protocol(l, conn) || l->protocol != spoke' \
+    '!settle_protocol(l, conn)'
+
+plant early-425 src/client/request.c testClient_early \
+  'ClientEarly.TooEarlyIsAnsweredByAskingAgainAfterTheHandshake @ early-425' \
+    'head->status == 425 && r->sent_early' \
+    'head->status == 424 && r->sent_early'
+
+plant early-425-once src/client/request.c testClient_early \
+  'ClientEarly.TooEarlyIsAnsweredByAskingAgainAfterTheHandshake @ early-425-once' \
+    '    r->no_early = 1;
+    r->plan = GHCLI_RETRY_AGAIN;
+    (void)ghcli_engine_cancel' \
+    '    r->plan = GHCLI_RETRY_AGAIN;
+    (void)ghcli_engine_cancel'
 
 plant crl-issuers src/client/tls.c testClient_tls \
   'ClientRevocation.CrlIssuersAreHandedOn @ crl-issuers' \

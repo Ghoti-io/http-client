@@ -181,6 +181,80 @@ struct Ran : Told {
 
 } // namespace
 
+// ---- Early data ------------------------------------------------------------------------
+
+namespace {
+
+int take_early(void *, const GTLS_EarlyOffer *) {
+  return 1;
+}
+int leave_early(void *, const GTLS_EarlyOffer *) {
+  return 0;
+}
+
+// A server that takes early data or does not, answers, and closes, so that the next request
+// makes a connection that resumes.
+struct EarlySite : Site {
+  std::vector<GTLS_EarlyStatus> early;
+  explicit EarlySite(bool refuse) :
+      Site(BOTH, [refuse](GTLS_ContextConfig & c) {
+        c.max_early_data = 4096;
+        c.anti_replay = refuse ? leave_early : take_early;
+      }) {
+    answer = [this](Side & s, uint32_t id, const std::string & path) {
+      GTLS_EarlyStatus status = GTLS_EARLY_NONE;
+      (void)gnio_conn_tls_early_status(s.peer->conn, &status);
+      early.push_back(status);
+      s.say(id, path);
+      s.flush();
+      s.peer->close();
+    };
+  }
+  // One request that may go early, and the connection gone after it.
+  std::string visit(Client & c, bool closes = true) {
+    Url u(server.url("/a"));
+    Told t;
+    GHCLI_RequestOptions o = t.options(u);
+    o.early_data = GHCLI_EARLY_ANONYMOUS;
+    t.start(c, o);
+    EXPECT_TRUE(t.finish(loop));
+    EXPECT_TRUE(loop.until([&c, closes] {
+      GHCLI_ClientStats s;
+      ghcli_client_stats(c.c, &s);
+      return !closes || s.connections_open == 0;
+    }));
+    return std::to_string(t.status) + " " + t.body + " attempts " +
+        std::to_string(t.end.attempts);
+  }
+};
+
+} // namespace
+
+TEST(ClientEarlyH2, ItGoesBeforeTheHandshakeAndAgainWhenRefused) {
+  for (const bool refuse : {false, true}) {
+    SCOPED_TRACE(refuse);
+    EarlySite site(refuse);
+    Client c(site.loop, trusting());
+    EXPECT_EQ(site.visit(c), "200 /a attempts 1");
+    EXPECT_EQ(site.visit(c), "200 /a attempts 1") << "[check: early-h2]";
+    ASSERT_EQ(site.early.size(), 2u) << "asked once each time";
+    EXPECT_EQ(site.early[1], refuse ? GTLS_EARLY_REJECTED : GTLS_EARLY_ACCEPTED);
+    EXPECT_EQ(site.old, 0);
+  }
+}
+
+// What went early was written in HTTP/2, and the server no longer speaks it.
+TEST(ClientEarlyH2, AServerThatSpeaksSomethingElseNowIsAskedAgain) {
+  EarlySite site(false);
+  Client c(site.loop, trusting());
+  EXPECT_EQ(site.visit(c), "200 /a attempts 1");
+  static const char * const one[] = {"http/1.1"};
+  site.tls.settings.alpn = one;
+  site.tls.settings.alpn_count = 1;
+  ASSERT_EQ(gnio_tls_endpoint_swap(site.tls.endpoint, &site.tls.settings), GNIO_OK);
+  EXPECT_EQ(site.visit(c, false), "200 hello attempts 2") << "[check: early-other-protocol]";
+}
+
 // ---- Which version ----------------------------------------------------------------------
 
 TEST(ClientVersion, IsTheBestThatAServerTakes) {
@@ -445,7 +519,7 @@ TEST(ClientH2, ARenegotiationEndsTheConnection) {
     struct Asker {
       GHCLI_Route route;
       GNIO_PoolPlace * place;
-    } asker = {{u.u, nullptr, p, 0, nullptr, 0, 0}, nullptr};
+    } asker = {{u.u, nullptr, p, 0, nullptr, 0, 0, 0}, nullptr};
     GNIO_PoolWait * wait = nullptr;
     ASSERT_EQ(ghcli_lane_acquire(c.c->now, site.loop.gcu, &asker.route, GNIO_POOL_ANY,
                   [](void * user, GNIO_PoolWait *, GNIO_PoolOutcome, GNIO_PoolPlace * place,

@@ -118,6 +118,27 @@ typedef enum GHCLI_ContentKind {
   GHCLI_CONTENT_STREAMED
 } GHCLI_ContentKind;
 
+/**
+ * @brief Whether a request may be sent before the TLS handshake is over, as early data
+ * (RFC 8446 section 2.3).
+ *
+ * It saves a round trip on a new connection to a server that was asked before and offered
+ * it. **Whoever records such a request can send it to the server again**, so it is done
+ * only when asked, and only for a method that is safe (RFC 9110 section 9.2.1: GET, HEAD,
+ * OPTIONS, TRACE) without content, to an `https:` server that is not reached by handing
+ * the request to a proxy. Otherwise, and where the server or the session does not permit
+ * it, the request goes after the handshake as usual. One that the server answers with 425
+ * (Too Early) is sent again after the handshake (RFC 8470 section 5.2), and so is one that
+ * cannot be sent again as it was written.
+ */
+typedef enum GHCLI_EarlyData {
+  GHCLI_EARLY_NEVER = 0, ///< After the handshake.
+  /** Early, unless it says who is asking: with `Authorization`, `Cookie` or
+   *  `Proxy-Authorization`, or on a session of a client with a certificate. */
+  GHCLI_EARLY_ANONYMOUS,
+  GHCLI_EARLY_ALWAYS, ///< Early, whoever it says is asking.
+} GHCLI_EarlyData;
+
 /** @brief Which version of HTTP a request may go in. */
 typedef enum GHCLI_Protocol {
   /** In a request, what its client says. In a client, HTTP/2 where an `https:` server
@@ -278,6 +299,7 @@ typedef struct GHCLI_Attempt {
   int status;           ///< The status that came; 0 for none.
   int reused;           ///< On a connection that had been used before.
   GHCLI_Timing timing;
+  int early; ///< Some of it was sent as early data, whether or not that was accepted.
 } GHCLI_Attempt;
 
 /**
@@ -427,6 +449,7 @@ typedef struct GHCLI_RequestOptions {
   const GHCLI_Url * site;
   int navigation; ///< It opens a page of its own (::GHCLI_CookieUse.navigation).
   GHCLI_Protocol protocol; ///< Which version of HTTP.
+  GHCLI_EarlyData early_data; ///< Whether it may go before the handshake is over.
   /** This request's own ::GHCLI_Timeouts.request_ms; 0 is the client's. */
   uint64_t request_ms;
   GHCLI_RequestHandler handler; ///< Who is told.

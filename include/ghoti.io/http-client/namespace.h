@@ -66,6 +66,7 @@
 #define GHCLI_CookieFate GHOTIIO_HTTP_CLIENT(GHCLI_CookieFate)
 #define GHCLI_CookieUse GHOTIIO_HTTP_CLIENT(GHCLI_CookieUse)
 #define GHCLI_Cookies GHOTIIO_HTTP_CLIENT(GHCLI_Cookies)
+#define GHCLI_EarlyData GHOTIIO_HTTP_CLIENT(GHCLI_EarlyData)
 #define GHCLI_End GHOTIIO_HTTP_CLIENT(GHCLI_End)
 #define GHCLI_Fetched GHOTIIO_HTTP_CLIENT(GHCLI_Fetched)
 #define GHCLI_FetchedFn GHOTIIO_HTTP_CLIENT(GHCLI_FetchedFn)
