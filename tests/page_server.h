@@ -10,6 +10,7 @@
 #ifndef GHCLI_TESTS_PAGE_SERVER_H
 #define GHCLI_TESTS_PAGE_SERVER_H
 
+#include <cstdlib>
 #include <gtest/gtest.h>
 
 #include <ghoti.io/cutil/loop.h>
@@ -33,9 +34,13 @@ struct Loop {
       EXPECT_EQ(gcu_loop_destroy(gcu), GCU_LOOP_OK);
     }
   }
-  // Run until `done` holds, or ten seconds have passed.
+  // Run until `done` holds, or ten seconds have passed: times GHCLI_TEST_SLOW where the
+  // tests run many times slower than the clock, as they do under Valgrind.
   bool until(const std::function<bool()> & done) {
-    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const char * by = std::getenv("GHCLI_TEST_SLOW");
+    const int slower = by != nullptr && std::atoi(by) > 0 ? std::atoi(by) : 1;
+    const auto end =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10 * slower);
     while (!done()) {
       if (std::chrono::steady_clock::now() > end) {
         return false;
