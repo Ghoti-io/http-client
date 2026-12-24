@@ -319,7 +319,9 @@ unknown length is refused there.
 **One wait is timed at a time**: writing (`write_stall_ms`), the 100 (`expect_ms`), the
 response's head from the end of the request (`response_head_ms`; interim responses do not
 make it later), and content (`read_stall_ms`). While the application is the one that has
-not read or not sent, nothing is timed here.
+not read or not sent, nothing is timed here. A request waiting for one of the server's
+streams waits with those ahead of it; if none is ahead, because the server allows no
+stream for now, the wait is bounded by `response_head_ms`.
 
 **Canceling** drops a request that was not written at all. Otherwise the rest of the
 response is read and dropped if its length is known, at most 64 KiB of it is left and it

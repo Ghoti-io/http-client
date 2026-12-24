@@ -176,7 +176,8 @@ typedef struct GHCLI_Timeouts {
   uint64_t handshake_ms;
   /**
    * From the end of the request to the end of the final response's head. An
-   * interim response does not start it again.
+   * interim response does not start it again. It also bounds the wait for an HTTP/2
+   * stream when the server allows none and no other request is ahead.
    */
   uint64_t response_head_ms;
   /**
