@@ -394,7 +394,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
 .PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-harden check-counters check-specs
-.PHONY: libver-gen cookie-jar check-cookies cache-proxy check-cache interop-ask interop-build check-interop check-autobahn check-autobahn-full
+.PHONY: libver-gen cookie-jar check-cookies cache-proxy check-cache bench bench-program interop-ask interop-build check-interop check-autobahn check-autobahn-full
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
 .PHONY: fuzz fuzz-clean
@@ -511,6 +511,19 @@ check-interop: $(INTEROP_ASK) ## Run the client against real servers (INTEROP_EC
 	python3 -B tools/oracle/interop.py --ask $(abspath $(INTEROP_ASK)) \
 		--echo $(abspath $(INTEROP_ECHO)) \
 		$(foreach d,$(abspath $(CURDIR) $(PREFIX) $(dir $(INTEROP_ECHO))),--mount $(d))
+
+# Figures (tools/bench/bench.py): requests a second, heap and one delayed stream, against
+# http-server's echo_server, which INTEROP_ECHO names. Nothing fails for being slow.
+BENCH := $(APP_DIR)/bench/bench$(EXE_EXTENSION)
+
+$(BENCH): tools/bench/bench.c $(APP_DIR)/$(STATIC_TARGET) $(FLAGS_STAMP) | $(APP_DIR)/$(TARGET) $(LIBVER_GEN)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
+
+bench-program: $(BENCH) ## Build the program `make bench` runs
+
+bench: $(BENCH) ## Measure the client (INTEROP_ECHO=, http-server's echo_server)
+	python3 -B tools/bench/bench.py --bench $(abspath $(BENCH)) --echo $(abspath $(INTEROP_ECHO))
 
 # The same program against the Autobahn test suite (tools/oracle/autobahn.py), which needs its own
 # image too (tools/oracle/containers/AUTOBAHN).
