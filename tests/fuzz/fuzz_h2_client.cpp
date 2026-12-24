@@ -357,7 +357,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t * data, size_t size) {
     while (!wire.empty() && ghcli_engine_closing(w.e) == GHCLI_ENGINE_OPEN) {
       const size_t n = wire.size() < cut ? wire.size() : cut;
       // A copy of its own size, so that a sanitizer sees a read past it.
-      const std::vector<uint8_t> piece(wire.begin(), wire.begin() + static_cast<long>(n));
+      const uint8_t * at = reinterpret_cast<const uint8_t *>(wire.data());
+      const std::vector<uint8_t> piece(at, at + n);
       size_t taken = 0;
       Require(ghcli_engine_feed(w.e, w.now, piece.data(), n, &taken) == GHCLI_OK &&
               taken == n,

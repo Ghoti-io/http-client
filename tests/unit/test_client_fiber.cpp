@@ -193,8 +193,6 @@ TEST(ClientFiber, DestroyedInTheMiddleItIsCanceled) {
   EXPECT_TRUE(w.loop.until([&] { return s.peers.at(0).ended; }));
 }
 
-#endif
-
 TEST(ClientFiberWs, OpensReadsAndSendsInOrder) {
   World w;
   page::WsSite site(w.loop);
@@ -290,6 +288,8 @@ TEST(ClientFiberWs, TheServersEndComesAfterWhatItSaid) {
     EXPECT_EQ(ghcli_fiber_ws_start(w.client, w.loop.gcu, nullptr, &o, &ws), GHCLI_ERR_INVALID);
   });
 }
+
+#endif
 
 int main(int argc, char ** argv) {
   ::testing::InitGoogleTest(&argc, argv);
