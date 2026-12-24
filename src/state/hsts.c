@@ -125,7 +125,8 @@ static size_t without_root(const char * host, size_t len) {
 static GHCLI_Result note(GHCLI_Hsts * s, const char * host, size_t len, int64_t expires,
     int subdomains, int64_t now_s, int keep) {
   len = without_root(host, len);
-  Host * h = (Host *)ghcli_names_find(&s->names, host, len);
+  void * found = ghcli_names_find(&s->names, host, len);
+  Host * h = found;
   if (h != NULL && keep && h->expires > now_s) {
     return GHCLI_OK;
   }
@@ -218,7 +219,8 @@ int ghcli_hsts_covers_at(GHCLI_Hsts * s, const GHCLI_Url * u, int64_t now_s) {
   const size_t len = without_root(u->host, u->host_len);
   (void)GCU_MUTEX_LOCK(s->lock);
   for (size_t at = 0; at < len && !covers;) {
-    Host * h = (Host *)ghcli_names_find(&s->names, u->host + at, len - at);
+    void * found = ghcli_names_find(&s->names, u->host + at, len - at);
+    Host * h = found;
     if (h != NULL && h->expires <= now_s) {
       drop(s, h);
     } else if (h != NULL) {

@@ -187,7 +187,8 @@ static Kept * make_one(const GHCLI_Cookies * jar, Span name, Span value, Span pa
 }
 
 static Domain * domain_of(const GHCLI_Cookies * jar, const char * name, size_t len) {
-  return (Domain *)ghcli_names_find(&jar->domains, name, len);
+  void * found = ghcli_names_find(&jar->domains, name, len);
+  return found;
 }
 
 // The one of that name, made if there is none.
