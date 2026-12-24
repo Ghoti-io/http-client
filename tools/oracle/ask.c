@@ -86,6 +86,8 @@ typedef struct Ask {
   uint64_t hash;
   char server[80];
   char read[80];
+  char header[8]; ///< Its `Early` field, which nginx is told to send.
+  int early;      ///< Attempts that sent any of the request early.
   char text[400];
   int decoded;
   GHCLI_End end;
@@ -132,6 +134,12 @@ static void on_head(void * user, GHCLI_Request * r, const GHCLI_Head * head) {
   a->stopped = head->content_stopped;
   a->decoded = head->decoded;
   copy_field(head->fields, "server", a->server, sizeof a->server);
+  copy_field(head->fields, "early", a->header, sizeof a->header);
+}
+
+static void on_attempt(void * user, GHCLI_Request * r, const GHCLI_Attempt * attempt) {
+  (void)r;
+  ((Ask *)user)->early += attempt->early != 0;
 }
 
 static void on_content(
@@ -377,6 +385,7 @@ int main(int argc, char ** argv) {
   int from = 0;
   int to = 0;
   int i = 1;
+  int afresh = 0; // a new connection for each request of --times
   for (; i < argc && strncmp(argv[i], "--", 2) == 0; i++) {
     if (strcmp(argv[i], "--expect") == 0) {
       o.expect_continue = 1;
@@ -432,6 +441,10 @@ int main(int argc, char ** argv) {
     } else if (strcmp(argv[i], "--cases") == 0 && i + 2 < argc) {
       case_from = atoi(argv[++i]);
       case_to = atoi(argv[++i]);
+    } else if (strcmp(argv[i], "--early") == 0) {
+      o.early_data = GHCLI_EARLY_ANONYMOUS;
+    } else if (strcmp(argv[i], "--fresh") == 0) {
+      afresh = 1;
     } else if (strcmp(argv[i], "--again") == 0) {
       again = 1;
     } else if (strcmp(argv[i], "--redirects") == 0 && i + 1 < argc) {
@@ -473,6 +486,9 @@ int main(int argc, char ** argv) {
   GHCLI_Url * url = NULL;
   GHCLI_ClientConfig config;
   ghcli_client_config_default(&config);
+  if (afresh) {
+    config.timeouts.connection_life_ms = config.timeouts.pool_idle_ms = 200;
+  }
   // The kernel's clock for a dead peer is minutes; a case that hangs is a failure.
   config.timeouts.request_ms = 20000;
   GHCLI_Client * client = NULL;
@@ -480,6 +496,7 @@ int main(int argc, char ** argv) {
   GHCLI_ProxyChain * chain = NULL;
   o.method = argv[i];
   o.handler = (GHCLI_RequestHandler){.on_interim = on_interim,
+      .on_attempt = on_attempt,
       .on_head = on_head,
       .on_content = on_content,
       .on_trailers = on_trailers,
@@ -531,7 +548,7 @@ int main(int argc, char ** argv) {
     const uint64_t until = n == 0 ?
         0 :
         gnio_clock_monotonic_ms(gnio_clock_system()) +
-            (uint64_t)(from + (n - 1) % (to - from + 1));
+            (uint64_t)(afresh ? 300 : from + (n - 1) % (to - from + 1));
     for (uint64_t now; (now = gnio_clock_monotonic_ms(gnio_clock_system())) < until;) {
       (void)gcu_loop_run_once(loop, (int)(until - now));
     }
@@ -605,7 +622,7 @@ int main(int argc, char ** argv) {
          "\tsame=%d\treused=%d\tattempts=%d\tauth=%s"
          "\tproxies=%zu\tfailed=%zu\twhy=%s\tsaid=%d\tsocks=%d\tknows=%s\tptls=%04x"
          "\tmessages=%d\tcode=%u\tcompressed=%d\topened=%d\trefusal=%s"
-         "\tredirects=%u\tdecoded=%d\ttext=%s\n",
+         "\tredirects=%u\tdecoded=%d\tearly=%d\theader=%s\ttext=%s\n",
       a.status, a.version, ghcli_cause_string(a.end.cause), ghcli_phase_string(a.end.phase),
       (int)a.end.processed, a.bytes, a.hash, a.interim, a.stopped, a.read, a.server,
       (unsigned)a.end.tls.version, a.end.tls.resumed,
@@ -615,6 +632,6 @@ int main(int argc, char ** argv) {
       ghcli_cause_string(a.end.proxy.cause), a.end.proxy.status, a.end.proxy.socks_reply,
       ghcli_auth_scheme_string(a.end.proxy.auth), (unsigned)a.end.proxy.tls.version,
       a.messages, a.code, a.compressed, opened, a.refusal != NULL ? a.refusal : "",
-      (unsigned)a.end.redirects, a.decoded, a.text);
+      (unsigned)a.end.redirects, a.decoded, a.early, a.header, a.text);
   return 0;
 }

@@ -81,6 +81,9 @@ http {
     listen 127.0.0.1:$NGINX_H2_PORT ssl;
     http2 on;
     http2_max_concurrent_streams 4;
+    ssl_early_data on;
+    location /early/ { alias $W/files/; add_header Early \$ssl_early_data always; }
+    location /late/ { if (\$ssl_early_data) { return 425; } alias $W/files/; }
     ssl_certificate $W/server.pem;
     ssl_certificate_key $W/server.key;
     root $W/files;

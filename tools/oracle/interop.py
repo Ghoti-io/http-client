@@ -24,6 +24,7 @@ without its server.
 """
 
 import argparse
+import base64
 import os
 import pathlib
 import random
@@ -31,6 +32,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 
@@ -459,6 +461,42 @@ def cases(big):
     ]
 
 
+def early_cases():
+    """TLS 1.3 early data, with http-server and with nginx, which is OpenSSL's."""
+    ok = {"cause": "none", "processed": "2", "status": "200", "resumed": "1",
+          "attempts": "1"}
+    again = dict(ok, attempts="2", early="1")
+    root = ["--ca", "/certs/root.der"]
+    twice = root + ["--fresh", "--times", "2"]
+    early = twice + ["--early"]
+    out = []
+    for name, version, speaks in (("HTTP/2", [], "2"), ("HTTP/1.1", ["--http1"], "1")):
+        def add(peer, what, args, wanted):
+            out.append((peer, "early data, %s: %s" % (name, what), version + args,
+                        dict(wanted, version=speaks)))
+        add("http-server/early", "taken", early + ["GET", "@/early/safe"],
+            dict(ok, early="1", text="early=before-handshake"))
+        add("http-server/early", "not asked for", twice + ["GET", "@/early/safe"],
+            dict(ok, early="0", text="early=none"))
+        add("http-server/early", "one the server waits for",
+            early + ["GET", "@/early/unsafe"], dict(ok, early="1", text="early=deferred"))
+        add("http-server/early", "too early", early + ["GET", "@/early/refuse"],
+            dict(again, text="early=none"))
+        add("http-server/early", "one that says who asks",
+            early + ["--field", "Authorization", "x", "GET", "@/early/safe"],
+            dict(ok, early="0", text="early=none"))
+        add("nginx/h2", "taken", early + ["GET", "@/early/small.txt"],
+            dict(ok, early="1", header="1"))
+        add("nginx/h2", "not asked for", twice + ["GET", "@/early/small.txt"],
+            dict(ok, early="0", header=""))
+        # nginx refuses only while the handshake is unfinished when it looks, which is its
+        # own timing: either way the request has to succeed.
+        add("nginx/h2", "too early, or not",
+            early + ["GET", "@/late/small.txt"],
+            dict(ok, attempts=range(1, 3), early="1"))
+    return out
+
+
 def content_cases(big):
     """Codings, and servers that want to know who asks."""
     ok = {"cause": "none", "processed": "2", "status": "200"}
@@ -598,7 +636,8 @@ def fill(word, ports):
 
 
 def ask(box, peer, args, port, ports):
-    scheme = "https" if peer in TLS or peer in FRONTS or peer in H2 and peer != "nghttpd/plain" else "http"
+    scheme = "https" if (peer in TLS or peer in FRONTS or peer == "http-server/early"
+                       or peer in H2 and peer != "nghttpd/plain") else "http"
     args = [a.replace("@", "%s://127.0.0.1:%d" % (scheme, port), 1) if a.startswith("@") else a
             for a in args]
     if peer in PROXIES:
@@ -607,19 +646,37 @@ def ask(box, peer, args, port, ports):
     return dict(p.split("=", 1) for p in out.rstrip("\n").split("\t"))
 
 
+def write_pem(into):
+    """The certificate of tests/data/tls and its key, as http-server's program reads them."""
+    into.chmod(0o755)
+    for source, name, label in (("server.der", "server.pem", "CERTIFICATE"),
+                                ("server.pkcs8", "server.key", "PRIVATE KEY")):
+        der = (pathlib.Path(ARGS.certs) / source).read_bytes()
+        body = base64.encodebytes(der).decode()
+        (into / name).write_text("-----BEGIN %s-----\n%s-----END %s-----\n"
+                                 % (label, body, label))
+        (into / name).chmod(0o644)
+    # A ticket key's name and key; http-server takes no early data without one.
+    (into / "ticket.key").write_bytes(os.urandom(48))
+    (into / "ticket.key").chmod(0o644)
+    return str(into)
+
+
 def main():
     peers = pins()
     image = check_pins(peers)
     big = text(BIG)
     started = []
     failed = done = 0
+    held = tempfile.TemporaryDirectory()
+    pem = write_pem(pathlib.Path(held.name))
     try:
         def start(*args):
             name = run("run", "-d", "--rm", "--init", "--network=host", *EXTRA,
                        *args).decode().strip()
             started.append(name)
             return name
-        names = PLAIN + list(H2) + list(FRONTS) + TLS + list(PROXIES)
+        names = PLAIN + list(H2) + list(FRONTS) + TLS + list(PROXIES) + ["http-server/early"]
         ports = dict(zip(names, free_ports(len(names))))
         servers = [start("-e", "NGINX_PORT=%d" % ports["nginx"],
                          "-e", "APACHE_PORT=%d" % ports["apache2"],
@@ -641,10 +698,16 @@ def main():
         mounts = [x for d in ARGS.mount for x in ("-v", (d if ":" in d else d + ":" + d) + ":ro")]
         servers.append(start(*mounts, BUILD_IMAGE, "timeout", LIFETIME, ARGS.echo,
                              "--port", str(ports["http-server"])))
+        servers.append(start(*mounts, "-v", pem + ":/pem:ro", BUILD_IMAGE, "timeout",
+                             LIFETIME, ARGS.echo, "--port",
+                             str(ports["http-server/early"]), "--cert", "/pem/server.pem",
+                             "--key", "/pem/server.key", "--early-bytes", "16384",
+                             "--ticket-key", "/pem/ticket.key"))
         box = start(*mounts, "-v", ARGS.certs + ":/certs:ro", BUILD_IMAGE, "sleep", LIFETIME)
         for name, port in ports.items():
             wait_for(port, name)
         table = cases(big) + h2_cases(big) + tls_cases() + content_cases(big)
+        table += early_cases()
         table += proxy_cases(big) + ws_cases()
         table.append(("go/other", "it is there", ["GET", "@/hints"], {"status": "200"}))
         done, failed = follow(box, servers[0], ports["go"], ports["go/other"])
