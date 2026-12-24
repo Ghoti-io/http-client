@@ -888,3 +888,56 @@ the alert, and `ghcli_client_destroy()` refuses until it has gone.
 - **Names.** Every public type, function and macro starts with `GHCLI_` or
   `ghcli_`, and every exported symbol is renamed into the version namespace in
   `namespace.h`.
+
+## What a client says about itself
+
+A request reports its timing and its octets in its end, and every time it was sent in
+`on_attempt`. `on_sending` takes the trace it belongs to, for `traceparent` and `tracestate`.
+Only numbers are reported: no URL, field or content is in an attempt or in a client's counts,
+so both can be logged as they are. An application that logs a URL has it from
+ghcli_request_url() and decides what of it to keep.
+
+ghcli_client_stats() reads the counts, from any thread:
+
+<!-- counters -->
+| Member | Counts | Does not move for |
+|---|---|---|
+| `requests` | requests that a loop took up | one that was made and never started; a cache's own question |
+| `ended` | those that are over | one that is still under way |
+| `causes` | ends, by cause; `GHCLI_CAUSE_NONE` is a whole response, of any status | an attempt that was followed by another |
+| `cache` | ends, by what a cache had to do with them | a question that a cache asks on its own |
+| `cache_checks` | questions asked behind a stale response | a question that a request waits for |
+| `attempts` | heads that were sent | a connection that could not be made |
+| `retries` | times sent again at the same place: a failure, a status, a challenge | a redirect |
+| `redirects` | redirects followed | one that is not followed |
+| `content_sent` | octets of request content taken | a request without content |
+| `content_received` | octets of content from servers, as they came, of requests that are over | what a cache gave |
+| `content_told` | octets of content given to applications, decoded | a redirect's content |
+| `connections_opened` | connections made | a connection that is used again |
+| `connections_failed` | connections that could not be made | an answer that says no |
+| `connections_reused` | times a request got a connection that had served | the first use |
+| `connections_open` | now | a connection that could not be made |
+| `connections_idle` | now, of those | one with a request on it |
+| `connecting` | now | one that is made |
+| `waiting` | requests waiting for a connection, now | one that has a connection |
+<!-- /counters -->
+
+## Draining and new settings
+
+ghcli_client_drain() finishes a client. What has not been sent is not sent: a request that
+waits for a connection, a turn or a retry ends with `GHCLI_CAUSE_DRAINING`, and so does one
+started afterwards. What has been sent may have been acted on, so it gets until the deadline,
+and one canceled then says that it may have been processed. A WebSocket is closed with 1001.
+Cache questions that nothing waits for are canceled. When the last request is over the idle
+connections are closed, HTTP/2 ones with GOAWAY.
+
+ghcli_client_configure() replaces all of the settings at once. A request holds the ones it was
+created with until it is over, so one exchange never goes by two sets of rules. A connection
+belongs to the settings that made it: a later request does not take it, so that new TLS
+settings, proxies and limits hold for everything asked afterwards. An old one is closed when
+it has nothing left to do. Where the client has credentials or a certificate of its own,
+what was cached before is not given out afterwards: it may have been for who the client was
+then.
+
+What is stored or counted for the client as a whole (the cache, cookies, HSTS, credentials and
+the bounds on memory, connections and waiting requests) cannot be replaced while it runs.

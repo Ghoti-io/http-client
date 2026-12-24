@@ -447,7 +447,7 @@ TEST(ClientH2, ARenegotiationEndsTheConnection) {
       GNIO_PoolPlace * place;
     } asker = {{u.u, nullptr, p, 0, nullptr, 0, 0}, nullptr};
     GNIO_PoolWait * wait = nullptr;
-    ASSERT_EQ(ghcli_lane_acquire(c.c, site.loop.gcu, &asker.route, GNIO_POOL_ANY,
+    ASSERT_EQ(ghcli_lane_acquire(c.c->now, site.loop.gcu, &asker.route, GNIO_POOL_ANY,
                   [](void * user, GNIO_PoolWait *, GNIO_PoolOutcome, GNIO_PoolPlace * place,
                       GNIO_Result) { static_cast<Asker *>(user)->place = place; },
                   &asker, &wait),

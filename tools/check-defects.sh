@@ -1474,7 +1474,7 @@ plant h2-only-is-a-wish src/client/link.c testClient_h2 \
 
 plant client-protocol-unread src/client/request.c testClient_h2 \
   'ClientVersion.IsTheClientsWhereARequestDoesNotSay @ client-protocol' \
-    'options->protocol != GHCLI_PROTOCOL_ANY ? options->protocol : client->protocol;' \
+    'options->protocol != GHCLI_PROTOCOL_ANY ? options->protocol : set->protocol;' \
     'options->protocol;'
 
 plant key-without-the-protocol src/client/lane.c testClient_h2 \
@@ -1623,8 +1623,8 @@ plant client-request-rule-looser src/client/request.c testClient \
 # The answer of the allow callback is ignored.
 plant client-allow-not-asked src/client/request.c testClient \
   'ClientPlaces.TheClientsCallbackRefusesAUrl @ allow-asked' \
-    '  if (c->allow != NULL && !c->allow(c->allow_user, r->url)) {' \
-    '  if (c->allow != NULL && c->allow(c->allow_user, r->url) < 0) {'
+    '  if (r->set->allow != NULL && !r->set->allow(r->set->allow_user, r->url)) {' \
+    '  if (r->set->allow != NULL && r->set->allow(r->set->allow_user, r->url) < 0) {'
 
 # No timer is set for the time of the whole request.
 plant client-request-untimed src/client/request.c testClient \
@@ -1635,8 +1635,8 @@ plant client-request-untimed src/client/request.c testClient \
 # One connection more than the limit.
 plant client-connections-uncapped src/client/client.c testClient \
   'ClientLimits.ConnectionsAreCounted @ connections-capped' \
-    '(size_t)c->limits.max_connections,' \
-    '(size_t)c->limits.max_connections + 1,'
+    '(size_t)c->max_connections,' \
+    '(size_t)c->max_connections + 1,'
 
 # The end is told from inside the cancel.
 plant client-cancel-inside src/client/request.c testClient \
@@ -1681,10 +1681,10 @@ plant client-destroyed-in-use src/client/client.c testClient \
     '  if (gcu_atomic_size_load(&client->request_count) == SIZE_MAX) {'
 
 # A User-Agent may split the head.
-plant client-agent-unchecked src/client/client.c testClient \
+plant client-agent-unchecked src/client/settings.c testClient \
   'ClientRefuses.SettingsItCannotUse @ agent-checked' \
-    '  if (!ghttp_field_is_sendable("User-Agent", 10, agent, agent_len)) {' \
-    '  if (agent_len > (size_t)1 << 20) {'
+    '  if (!ghttp_field_is_sendable("User-Agent", 10, agent, strlen(agent))) {' \
+    '  if (strlen(agent) > (size_t)1 << 20) {'
 
 # A request is not judged until it is sent.
 plant client-request-unchecked src/client/request.c testClient \
@@ -1749,8 +1749,8 @@ plant pool-key-any-rule src/client/lane.c testClient_pool \
 # One connection more to a place than the limit.
 plant pool-key-uncapped src/client/lane.c testClient_pool \
   'ClientPool.RequestsWaitInTurnForTheOneConnection @ key-capped' \
-    '(size_t)c->limits.max_connections_per_key;' \
-    '(size_t)c->limits.max_connections_per_key + 1;'
+    '(size_t)set->limits.max_connections_per_key;' \
+    '(size_t)set->limits.max_connections_per_key + 1;'
 
 # What a server says of how long it keeps a connection is not heard.
 plant pool-keep-alive-unheard src/client/request.c testClient_pool \
@@ -1846,7 +1846,7 @@ plant retry-expect-kept src/client/request.c testClient_pool \
 # The policy of the client is not used.
 plant retry-policy-unused src/client/request.c testClient_pool \
   'ClientRetry.AStatusIsRepeatedByPolicyOnly @ policy-retry' \
-    '  f.policy = &r->client->retry;' \
+    '  f.policy = &r->set->retry;' \
     '  f.policy = NULL;'
 
 # What the server asks for is not waited.
@@ -2697,9 +2697,9 @@ plant proxy-identity src/proxy/way.c testClient_proxy \
 
 plant proxy-key src/client/lane.c testClient_proxy \
   'ClientProxies.AConnectionIsForItsOwnWay @ proxy-key' \
-    '  (void)ghcli_link_options(client, route, &o);
+    '  (void)ghcli_link_options(set, route, &o);
 ' \
-    '  (void)ghcli_link_options(client, route, &o);
+    '  (void)ghcli_link_options(set, route, &o);
   o.route = NULL;
 '
 
@@ -2710,13 +2710,13 @@ plant proxy-ways-unbounded src/proxy/way.c testClient_proxy \
 
 plant proxy-past-any-rule src/client/request.c testClient_proxy \
   'ClientProxyRule.AnAddressRuleNeedsLeaveToGoThroughOne @ proxy-rule' \
-    '(!c->proxy_past_rule || !ghcli' \
+    '(!set->proxy_past_rule || !ghcli' \
     '(!ghcli'
 
 plant proxy-rule-literal src/client/request.c testClient_proxy \
   'ClientProxyRule.AnAddressRuleNeedsLeaveToGoThroughOne @ proxy-rule-literal' \
-    '(!c->proxy_past_rule || !ghcli_link_is_allowed(r->url, &r->rule))' \
-    '!c->proxy_past_rule'
+    '(!set->proxy_past_rule || !ghcli_link_is_allowed(r->url, &r->rule))' \
+    '!set->proxy_past_rule'
 
 plant proxy-field src/client/request.c testClient_proxy \
   'ClientProxyRule.WhatIsForAProxyIsNoField @ proxy-field' \
@@ -2881,13 +2881,13 @@ plant redirect-with-the-certificate src/client/link.c testClient_redirect \
 
 plant redirect-policy-of-the-client src/client/request.c testClient_redirect \
   'ClientRedirect.ALoopEnds @ redirect-own-policy' \
-    'options->redirect ? options->redirect : &client->redirect;' \
-    '&client->redirect;'
+    'options->redirect ? options->redirect : &set->redirect;' \
+    '&set->redirect;'
 
 plant redirect-not-judged src/client/request.c testClient_redirect \
   'ClientRedirect.EachPlaceIsJudged @ redirect-allow' \
-    '!c->allow(c->allow_user, how.to)' \
-    '!c->allow(c->allow_user, r->url)'
+    '!r->set->allow(r->set->allow_user, how.to)' \
+    '!r->set->allow(r->set->allow_user, r->url)'
 
 plant redirect-no-is-yes src/client/request.c testClient_redirect \
   'ClientRedirect.TheApplicationMaySayNo @ redirect-declined' \
@@ -3108,8 +3108,8 @@ plant ws-turn-not-waked src/client/turn.c testWebsocket \
 
 plant ws-turns-unbounded src/client/turn.c testWebsocket \
   'WebSocketTurn.IsWaitedForOnlySoLong @ ws-turns-bounded' \
-    'if (count < c->limits.max_waiting) {' \
-    'if (count < 100 * c->limits.max_waiting) {'
+    'if (count < c->max_waiting) {' \
+    'if (count < 100 * c->max_waiting) {'
 
 plant ws-turn-for-good src/client/request.c testWebsocket \
   'WebSocketTurn.IsWaitedForOnlySoLong @ ws-turn-time' \
@@ -3118,7 +3118,7 @@ plant ws-turn-for-good src/client/request.c testWebsocket \
 
 plant ws-cap-of-requests src/client/lane.c testWebsocket \
   'WebSocketTurn.SoManyToAPlaceAndRequestsBesides @ ws-own-cap' \
-    'max_places = (size_t)client->limits.max_websockets_per_key;' \
+    'max_places = (size_t)set->limits.max_websockets_per_key;' \
     'max_places = 0;'
 
 plant ws-among-requests src/client/lane.c testWebsocket \
@@ -3713,12 +3713,12 @@ plant request-upgraded-after-allow src/client/request.c testClient_state \
     '  if (!upgrade(r)) {
     return;
   }
-  if (c->allow != NULL && !c->allow(c->allow_user, r->url)) {
+  if (r->set->allow != NULL && !r->set->allow(r->set->allow_user, r->url)) {
     ghcli_request_fail(r, GHCLI_ERR_REFUSED, GHCLI_CAUSE_POLICY, NULL);
     return;
   }
 ' \
-    '  if (c->allow != NULL && !c->allow(c->allow_user, r->url)) {
+    '  if (r->set->allow != NULL && !r->set->allow(r->set->allow_user, r->url)) {
     ghcli_request_fail(r, GHCLI_ERR_REFUSED, GHCLI_CAUSE_POLICY, NULL);
     return;
   }
@@ -3734,10 +3734,10 @@ plant redirect-not-upgraded src/client/redirect.c testClient_state \
 
 plant hsts-without-tls-in-the-clear src/client/request.c testClient_state \
   'ClientHsts.WithoutTlsSuchARequestFailsBeforeAnythingIsSent @ hsts-no-tls' \
-    '  if (c->tls == NULL) {
+    '  if (r->set->tls == NULL) {
     ghcli_request_fail(r, GHCLI_ERR_UNSUPPORTED, GHCLI_CAUSE_INSECURE, NULL);
     return 0;' \
-    '  if (c->tls == NULL) {
+    '  if (r->set->tls == NULL) {
     return 1;'
 
 # The cache.
@@ -4217,6 +4217,74 @@ plant cache-behind-freed src/client/cached.c testClient_cache \
 plant cache-take-back src/client/cached.c testClient_cache \
   'ClientCache.AStoreMayAnswerLaterAndIsTakenBackFrom @ cache-take-back' \
     '    store_of(c)->take_back(store_of(c)->user, &c->ask);
+' \
+    ''
+
+plant drain-queued src/client/request.c testClient_observe \
+  'Drain.WhatWaitsEndsAndWhatWasSentGoesOn @ drain-queued' \
+    'r->stream.engine == NULL && !r->over_there &&' \
+    'r->stream.engine == NULL && r->over_there &&'
+
+plant drain-takes-nothing src/client/request.c testClient_observe \
+  'Drain.WhatWaitsEndsAndWhatWasSentGoesOn @ drain-takes-nothing' \
+    '  if (draining) {' \
+    '  if (draining && r->check_only) {'
+
+plant drain-deadline src/client/request.c testClient_observe \
+  'Drain.WhatWasSentIsCanceledAtTheDeadline @ drain-deadline' \
+    '} else if (now >= r->drain_at) {' \
+    '} else if (now >= r->drain_at && r->drain_at == 0) {'
+
+plant drain-websocket src/client/websocket.c testWebsocket \
+  'WebSocket.ADrainedClientSaysThatItIsGoingAway @ drain-websocket' \
+    '(void)ghcli_ws_close(user, 1001, NULL, 0);' \
+    '(void)user;'
+
+plant reload-closes-old src/client/link.c testClient_observe \
+  'Configure.ARequestKeepsWhatItWasCreatedWith @ reload-closes-old' \
+    'if (served && retired && !is_dead(l)' \
+    'if (served && retired && l->conn == NULL && !is_dead(l)'
+
+plant reload-fixed src/client/settings.c testClient_observe \
+  'Configure.AllOfItOrNone @ reload-fixed' \
+    'config->limits.max_connections != c->max_connections' \
+    'config->limits.max_connections < c->max_connections'
+
+plant reload-lanes src/client/lane.c testClient_observe \
+  'Configure.ConnectionsAreMadeAnew @ reload-lanes' \
+    '(lane->loop != loop || lane->set != set)' \
+    'lane->loop != loop'
+
+plant count-retries src/client/request.c testClient_observe \
+  'Observe.ARetryAndARedirect @ count-retries' \
+    'count(r, &r->client->stats.retries);' \
+    'count(r, &r->client->stats.redirects);'
+
+plant count-check-unheard src/client/request.c testClient_observe \
+  'Observe.ACacheAskingBehindAResponse @ count-check-unheard' \
+    'r->check_only ? 0 : r->content_told;' \
+    'r->content_told;'
+
+plant attempt-moved-on src/client/request.c testClient_observe \
+  'Observe.ARetryAndARedirect @ attempt-moved-on' \
+    ': moved_on                     ? GHCLI_CAUSE_NONE' \
+    ': moved_on                     ? end->cause'
+
+plant trace-own-field src/client/request.c testClient_observe \
+  'Observe.TheTraceGoesWithEachSending @ trace-own-field' \
+    'has_field(q, names[i])' \
+    'has_field(q, "x")'
+
+plant trace-unsendable src/client/request.c testClient_observe \
+  'Observe.ATraceThatIsNoFieldValueIsNotSent @ trace-unsendable' \
+    '!ghttp_field_is_sendable(names[i], name_len, values[i], len)' \
+    'name_len + len == 0'
+
+plant crl-issuers src/client/tls.c testClient_tls \
+  'ClientRevocation.CrlIssuersAreHandedOn @ crl-issuers' \
+    '  c->revocation_crl_issuers = s->revocation_crl_issuers;
+  c->revocation_crl_issuer_lens = s->revocation_crl_issuer_lens;
+  c->revocation_crl_issuer_count = s->revocation_crl_issuer_count;
 ' \
     ''
 

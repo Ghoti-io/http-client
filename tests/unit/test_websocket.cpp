@@ -270,6 +270,16 @@ TEST(WebSocket, TheServerMayCloseFirst) {
   EXPECT_EQ(q.t.sum() + " " + q.t.reason, "none 1001 - bye");
 }
 
+TEST(WebSocket, ADrainedClientSaysThatItIsGoingAway) {
+  Quiet q;
+  ASSERT_EQ(ghcli_client_drain(q.c.c, 30000, nullptr, nullptr), GHCLI_OK);
+  ASSERT_TRUE(q.heard(8)) << "[check: drain-websocket]";
+  EXPECT_EQ(q.line().frames.back().code(), 1001);
+  q.line().write(closing(1001));
+  q.line().peer->close();
+  ASSERT_TRUE(q.t.finish(q.loop));
+}
+
 // RFC 6455 section 7.1.1: the server closes the connection first, and the client gives it a
 // time for that.
 TEST(WebSocket, WaitsForTheServerToCloseTheConnection) {

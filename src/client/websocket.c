@@ -548,6 +548,11 @@ static void alarm(void * user) {
   }
 }
 
+// The client is being drained (RFC 6455 section 7.4.1: 1001, going away).
+static void going(void * user) {
+  (void)ghcli_ws_close(user, 1001, NULL, 0);
+}
+
 static void on_end(void * user, GHCLI_Request * request, const GHCLI_End * end) {
   (void)request;
   GHCLI_WebSocket * ws = user;
@@ -636,7 +641,7 @@ static uint32_t to_u32(uint64_t ms) {
 }
 
 static void configure(
-    GHCLI_WebSocket * ws, const GHCLI_Client * client, const GHCLI_WsOptions * o) {
+    GHCLI_WebSocket * ws, const GHCLI_Settings * set, const GHCLI_WsOptions * o) {
   GHTTP_WsSessionConfig * c = &ws->config;
   ghttp_ws_session_config_default(c);
   c->role = GHTTP_WS_CLIENT;
@@ -651,9 +656,9 @@ static void configure(
   c->idle_ms = o->idle_ms;
   c->close_ms = o->close_ms;
   // As for a response: the longest silence inside a frame, and no floor of speed.
-  c->frame_pace.stall_ms = to_u32(client->timeouts.read_stall_ms);
+  c->frame_pace.stall_ms = to_u32(set->timeouts.read_stall_ms);
   c->frame_pace.min_bytes_per_second = 0;
-  c->write_pace.stall_ms = to_u32(client->timeouts.write_stall_ms);
+  c->write_pace.stall_ms = to_u32(set->timeouts.write_stall_ms);
   c->write_pace.min_bytes_per_second = 0;
   c->report = on_report;
   c->report_ctx = ws;
@@ -709,7 +714,9 @@ static GHCLI_Result fill(GHCLI_WebSocket * ws, const GHCLI_WsOptions * o) {
 GHCLI_Result ghcli_ws_open(GHCLI_Client * client, GCU_Loop * loop,
     const GHCLI_WsOptions * options, GHCLI_WebSocket ** out_ws) {
   static const GHCLI_TunnelUse use = {
-      .protocol = "websocket", .ask = ask, .over = over, .alarm = alarm};
+      .protocol = "websocket", .ask = ask, .over = over,
+      .alarm = alarm,
+      .going = going};
   static const GHCLI_RedirectPolicy none = {0};
   if (client == NULL || loop == NULL || out_ws == NULL || !options_are_whole(options)) {
     return GHCLI_ERR_INVALID;
@@ -722,7 +729,9 @@ GHCLI_Result ghcli_ws_open(GHCLI_Client * client, GCU_Loop * loop,
   ws->handler = options->handler;
   ws->user = options->user;
   ws->compress = options->compress != 0;
-  configure(ws, client, options);
+  GHCLI_Settings * set = ghcli_settings_take(client);
+  configure(ws, set, options);
+  ghcli_settings_release(set);
   GHCLI_Result result = fill(ws, options);
   if (result == GHCLI_OK) {
     const GHCLI_RequestOptions o = {.url = options->url,

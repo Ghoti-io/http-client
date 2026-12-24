@@ -52,6 +52,7 @@ typedef struct Hop {
 struct GHCLI_Way {
   GHCLI_Way * next; // the last used first; under the client's lock
   GHCLI_Client * client;
+  GHCLI_Settings * set; // whose it is; a connection that goes this way holds it
   GHCLI_ProxyChain * chain;
   GNIO_Route * route;
   GNIO_Route * to_last;
@@ -110,10 +111,11 @@ static GNIO_HopStep begin(void * ctx, GNIO_Conn * hop, const char * host, uint16
     void ** out_state) {
   const Hop * h = ctx;
   const GHCLI_Client * client = h->way->client;
+  const GHCLI_Settings * set = h->way->set;
   const GHCLI_ConnectAsk ask = {.allocator = client->alloc,
       .proxy = h->proxy->url,
       .store = h->proxy->store,
-      .user_agent = client->user_agent,
+      .user_agent = set->user_agent,
       .host = host,
       .port = port};
   GHCLI_Connect * c = NULL;
@@ -139,7 +141,7 @@ static void release(void * ctx) {
   unref(((Hop *)ctx)->way);
 }
 
-GNIO_TlsEndpoint * ghcli_way_tls(const GHCLI_Client * c, const GHCLI_Url * url) {
+GNIO_TlsEndpoint * ghcli_way_tls(const GHCLI_Settings * c, const GHCLI_Url * url) {
   // The identities of `tls` are for servers.
   const GHCLI_Tls * t = c->proxy_tls ? c->proxy_tls : c->tls;
   return ghcli_tls_endpoint(
@@ -151,7 +153,7 @@ GNIO_TlsEndpoint * ghcli_way_tls(const GHCLI_Client * c, const GHCLI_Url * url) 
 static void set_hop(
     GHCLI_Way * w, size_t i, char room[GHCLI_LITERAL_MAX], GNIO_Hop * to) {
   const GHCLI_ChainProxy * p = ghcli_proxy_chain_at(w->chain, i);
-  const GHCLI_Client * c = w->client;
+  const GHCLI_Settings * c = w->set;
   w->hops[i] = (Hop){w, p};
   to->host = ghcli_link_host(p->url, room, &to->host_len);
   to->port = p->url->port;
@@ -183,12 +185,14 @@ static GHCLI_Result make_route(
 }
 
 static GHCLI_Result make(
-    GHCLI_Client * c, const GHCLI_ProxyChain * chain, GHCLI_Way ** out_way) {
+    GHCLI_Settings * s, const GHCLI_ProxyChain * chain, GHCLI_Way ** out_way) {
+  GHCLI_Client * c = s->client;
   GHCLI_Way * w = gcu_allocator_calloc(c->alloc, 1, sizeof *w);
   if (w == NULL) {
     return GHCLI_ERR_OOM;
   }
   w->client = c;
+  w->set = s;
   w->chain = ghcli_proxy_chain_ref(chain);
   gcu_atomic_int_init(&w->uses, 1);
   gcu_atomic_int_init(&w->refs, 1);
@@ -214,7 +218,7 @@ static GHCLI_Result make(
 // ---- A client's ----------------------------------------------------------------------------------
 
 // The one of a chain, in front of the others and used once more; or NULL. With the lock.
-static GHCLI_Way * find(GHCLI_Client * c, const GHCLI_ProxyChain * chain) {
+static GHCLI_Way * find(GHCLI_Settings * c, const GHCLI_ProxyChain * chain) {
   for (GHCLI_Way ** at = &c->ways; *at != NULL; at = &(*at)->next) {
     GHCLI_Way * w = *at;
     if (w->chain == chain) {
@@ -228,10 +232,11 @@ static GHCLI_Way * find(GHCLI_Client * c, const GHCLI_ProxyChain * chain) {
 }
 
 GHCLI_Result ghcli_way_get(
-    GHCLI_Client * c, const GHCLI_ProxyChain * chain, GHCLI_Way ** out_way) {
-  (void)GCU_MUTEX_LOCK(c->lock);
+    GHCLI_Settings * c, const GHCLI_ProxyChain * chain, GHCLI_Way ** out_way) {
+  GHCLI_Client * client = c->client;
+  (void)GCU_MUTEX_LOCK(client->lock);
   GHCLI_Way * w = find(c, chain);
-  (void)GCU_MUTEX_UNLOCK(c->lock);
+  (void)GCU_MUTEX_UNLOCK(client->lock);
   if (w != NULL) {
     *out_way = w;
     return GHCLI_OK;
@@ -245,7 +250,7 @@ GHCLI_Result ghcli_way_get(
     return r;
   }
   GHCLI_Way * old = NULL;
-  (void)GCU_MUTEX_LOCK(c->lock);
+  (void)GCU_MUTEX_LOCK(client->lock);
   w = find(c, chain); // another loop may have made it meanwhile
   if (w != NULL) {
     old = made;
@@ -263,13 +268,13 @@ GHCLI_Result ghcli_way_get(
       c->way_count--;
     }
   }
-  (void)GCU_MUTEX_UNLOCK(c->lock);
+  (void)GCU_MUTEX_UNLOCK(client->lock);
   ghcli_way_release(old);
   *out_way = w;
   return GHCLI_OK;
 }
 
-void ghcli_ways_clear(GHCLI_Client * c) {
+void ghcli_ways_clear(GHCLI_Settings * c) {
   while (c->ways != NULL) {
     GHCLI_Way * w = c->ways;
     c->ways = w->next;

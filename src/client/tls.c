@@ -209,6 +209,9 @@ static GHCLI_Result make_endpoint(GHCLI_Tls * t, const GHCLI_TlsSettings * s,
     c->group_count = s->group_count;
   }
   c->revocation_mode = s->revocation;
+  c->revocation_crl_issuers = s->revocation_crl_issuers;
+  c->revocation_crl_issuer_lens = s->revocation_crl_issuer_lens;
+  c->revocation_crl_issuer_count = s->revocation_crl_issuer_count;
   c->peer_policy = s->peer_policy;
   c->peer_policy_user = s->peer_policy_user;
   if (id != NULL) {

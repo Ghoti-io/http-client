@@ -76,6 +76,7 @@ void ghcli_link_unref(GHCLI_Link * l) {
   gcu_allocator_free(c->alloc, l->proxy_content);
   ghttp_headers_destroy(l->proxy_fields);
   ghcli_way_release(l->way);
+  ghcli_settings_release(l->set); // after what is of it
   ghcli_url_free(l->url);
   gcu_allocator_free(c->alloc, l);
   // Last: the client may be destroyed once it is.
@@ -208,14 +209,27 @@ static void tell_pool(GHCLI_Link * l) {
   if (!l->opened || l->removed) {
     return;
   }
-  const size_t room = is_dead(l) || l->conn == NULL ? 0 : ghcli_engine_room(l->engine);
+  // One of settings that the client has no more takes nothing new once it has served, and
+  // goes when it is done. One that was opened for a request still gets to take it.
+  const int retired = gcu_atomic_int_load(&l->set->is_replaced) &&
+      gnio_pool_place_uses(l->place) > 0;
+  const size_t room =
+      is_dead(l) || l->conn == NULL || retired ? 0 : ghcli_engine_room(l->engine);
   if (room != l->room) {
     l->room = room;
     (void)gnio_pool_set_room(l->place, room);
   }
+  int served = 0;
   while (l->over > 0) {
     l->over--;
+    served = 1;
     (void)gnio_pool_release(l->place);
+  }
+  // Saying that there is no room does not close it, so it is closed: what it still carries
+  // goes on to its end.
+  if (served && retired && !is_dead(l) && l->conn != NULL) {
+    (void)ghcli_engine_drain(l->engine, ghcli_now_ms()); // a GOAWAY, in HTTP/2
+    l->again = 1;
   }
 }
 
@@ -418,13 +432,15 @@ static void on_open(GNIO_Conn * conn, void * ctx) {
   const GHCLI_Result made = ghcli_engine_create(l->protocol == GHCLI_PROTOCOL_HTTP2
           ? ghcli_engine_h2_ops()
           : ghcli_engine_h1_ops(),
-      NULL, &c->limits, &c->timeouts, c->alloc, ghcli_now_ms(), &l->engine);
+      NULL, &l->set->limits, &l->set->timeouts, c->alloc, ghcli_now_ms(), &l->engine);
   if (made != GHCLI_OK) {
     fail(l, made,
         made == GHCLI_ERR_OOM ? GHCLI_CAUSE_MEMORY : GHCLI_CAUSE_INTERNAL, NULL);
     close_now(l);
   } else {
     l->opened = 1;
+    l->tls_ms =
+        l->url->scheme == GHCLI_SCHEME_HTTPS ? ghcli_now_ms() - l->dialed_at : 0;
     l->room = ghcli_engine_room(l->engine);
     (void)gnio_pool_opened(l->place, l->room);
   }
@@ -498,7 +514,7 @@ static void on_tls_renegotiation(GNIO_Conn * conn, void * ctx) {
 
 // Those of servers. None is kept with a proxy.
 static GHCLI_Sessions * sessions_of(const GHCLI_Link * l) {
-  return l->forward || l->client->tls == NULL ? NULL : ghcli_tls_sessions(l->client->tls);
+  return l->forward || l->set->tls == NULL ? NULL : ghcli_tls_sessions(l->set->tls);
 }
 
 // A server may give a session at any time, so one that comes after a response is kept
@@ -674,6 +690,7 @@ static void on_dialed(void * user, GNIO_Dial * dial, GNIO_Result result,
   l->dial = NULL;
   l->report = *report;
   l->report.hop_state = NULL; // gone after this
+  l->dialed_at = ghcli_now_ms();
   if (result == GNIO_OK) {
     l->phase = GHCLI_PHASE_SECURING; // on_open comes after the handshake
     take_conn(l, conn);
@@ -752,7 +769,7 @@ void ghcli_link_url_place(
 
 static GNIO_Result dial_url(GHCLI_Link * l, const GNIO_DialOptions * o) {
   const GHCLI_Url * u = l->url;
-  GNIO_Dialer * dialer = l->client->dialer;
+  GNIO_Dialer * dialer = l->set->dialer;
   if (o->route != NULL) {
     // The last proxy is told the host as it is written, and nothing is looked up here.
     char room[GHCLI_LITERAL_MAX];
@@ -789,7 +806,7 @@ const GHCLI_Url * ghcli_link_target(const GHCLI_Route * route) {
 }
 
 size_t ghcli_link_options(
-    const GHCLI_Client * c, const GHCLI_Route * route, GNIO_DialOptions * o) {
+    const GHCLI_Settings * c, const GHCLI_Route * route, GNIO_DialOptions * o) {
   const GHCLI_Url * u = ghcli_link_target(route);
   size_t number = 0;
   if (route->way != NULL) {
@@ -830,7 +847,6 @@ static void fail_begin(GHCLI_Link * l, GNIO_Result r) {
 
 // Dial, or dial again in what is left of the time. Inside a way in.
 static GNIO_Result start_dial(GHCLI_Link * l) {
-  const GHCLI_Client * c = l->client;
   GNIO_DialOptions o;
   memset(&o, 0, sizeof o);
   o.handler.on_open = on_open;
@@ -852,7 +868,7 @@ static GNIO_Result start_dial(GHCLI_Link * l) {
       .anonymous = l->anonymous,
       .way = l->way,
       .forward = l->forward};
-  l->tls_number = ghcli_link_options(c, &route, &o);
+  l->tls_number = ghcli_link_options(l->set, &route, &o);
   GNIO_TlsSession * session = NULL;
   GHCLI_Sessions * all = sessions_of(l);
   if (o.tls != NULL && all != NULL) {
@@ -870,14 +886,16 @@ static GNIO_Result start_dial(GHCLI_Link * l) {
   return dialed;
 }
 
-GNIO_Result ghcli_link_open(GHCLI_Client * c, GCU_Loop * loop,
+GNIO_Result ghcli_link_open(GHCLI_Settings * set, GCU_Loop * loop,
     GNIO_PoolPlace * place, const GHCLI_Route * route) {
+  GHCLI_Client * c = set->client;
   GHCLI_Link * l = gcu_allocator_calloc(c->alloc, 1, sizeof *l);
   if (l == NULL) {
     return GNIO_ERR_OOM;
   }
   (void)gcu_atomic_size_fetch_add(&c->connections, 1);
   l->client = c;
+  l->set = ghcli_settings_ref(set);
   l->loop = loop;
   l->place = place;
   l->refs = 1; // the place's
@@ -891,7 +909,7 @@ GNIO_Result ghcli_link_open(GHCLI_Client * c, GCU_Loop * loop,
     l->rule = *route->rule;
   }
   const uint64_t now = ghcli_now_ms();
-  const uint64_t most = c->timeouts.connect_ms;
+  const uint64_t most = set->timeouts.connect_ms;
   l->dial_until = most < GHCLI_NO_DEADLINE - now ? now + most : GHCLI_NO_DEADLINE;
   gcu_loop_op_init(&l->timer, on_timer, l);
   (void)gnio_pool_place_set_data(place, l);

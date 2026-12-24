@@ -75,7 +75,7 @@ int ghcli_proxy_chain_needs_tls(const GHCLI_ProxyChain * chain);
 /** The way of a chain, one use of which is the caller's. ::GHCLI_ERR_UNSUPPORTED for one
  *  that needs TLS when the client has none; or ::GHCLI_ERR_OOM. */
 GHCLI_Result ghcli_way_get(
-    GHCLI_Client * client, const GHCLI_ProxyChain * chain, GHCLI_Way ** out_way);
+    GHCLI_Settings * settings, const GHCLI_ProxyChain * chain, GHCLI_Way ** out_way);
 /** Another use; returns it. NULL stays NULL. */
 GHCLI_Way * ghcli_way_ref(GHCLI_Way * way);
 /** That use is over; NULL does nothing. From any thread. */
@@ -88,10 +88,11 @@ const GNIO_Route * ghcli_way_route(const GHCLI_Way * way);
 const GNIO_Route * ghcli_way_route_to_last(const GHCLI_Way * way);
 
 /** What a client speaks TLS with the proxy at @p url by. */
-GNIO_TlsEndpoint * ghcli_way_tls(const GHCLI_Client * client, const GHCLI_Url * url);
+GNIO_TlsEndpoint * ghcli_way_tls(
+    const GHCLI_Settings * settings, const GHCLI_Url * url);
 
 /** Forget those of a client that is being destroyed. */
-void ghcli_ways_clear(GHCLI_Client * client);
+void ghcli_ways_clear(GHCLI_Settings * settings);
 
 #ifdef __cplusplus
 }

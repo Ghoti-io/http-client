@@ -66,6 +66,7 @@ typedef struct Tunnel {
 struct GHCLI_Request {
   GHCLI_Route route; // first, as ghcli_lane_acquire() has it
   GHCLI_Client * client;
+  GHCLI_Settings * set; // as they were when it was made
   GCU_Atomic_Int refs;
   GCU_Atomic_Int silent; // released, so no callback begins
 
@@ -165,6 +166,18 @@ struct GHCLI_Request {
   uint64_t age;
   int check_only; // it was made to ask about a stored response, and nobody hears it
   int dropped;    // the attempt under way is given up, for the cache's own reason
+  // Draining.
+  int listed;                             // it is in the client's `live`
+  GHCLI_Request * live_next, * live_prev; // there, under the client's lock
+  int drain;                              // under `lock`: the client is being drained
+  uint64_t drain_at; // the loop's: when it is canceled for that; GHCLI_NO_DEADLINE
+  // What is reported.
+  uint64_t started_at;
+  GHCLI_Timing timing; // of the attempt under way, or the last
+  int status;          // what it was answered with
+  uint64_t content_sent;
+  uint64_t content_received;
+  uint64_t content_told;
   GHCLI_Request * next_check; ///< Among those of the client that nobody hears.
 };
 
@@ -189,6 +202,9 @@ void ghcli_request_stored_end(GHCLI_Request * request);
 /** Give up the attempt under way, which the server has answered, and go on by itself. */
 void ghcli_request_drop_attempt(GHCLI_Request * request);
 /** A reference that keeps the request, and letting go of it. */
+/** Tell @p request's loop that its client is being drained. The client's lock is held. */
+void ghcli_request_post_drain(GHCLI_Request * request);
+
 void ghcli_request_hold(GHCLI_Request * request);
 void ghcli_request_let_go(GHCLI_Request * request);
 

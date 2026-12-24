@@ -68,7 +68,7 @@ typedef struct GHCLI_Route {
  * @p fn is told with @p user, whose first member must be a GHCLI_Route that stays valid
  * until then. A place's data is its GHCLI_Link.
  */
-GNIO_Result ghcli_lane_acquire(GHCLI_Client * client, GCU_Loop * loop,
+GNIO_Result ghcli_lane_acquire(GHCLI_Settings * settings, GCU_Loop * loop,
     const GHCLI_Route * route, GNIO_PoolUse use, GNIO_PoolReadyFn fn, void * user,
     GNIO_PoolWait ** out_wait);
 
@@ -79,6 +79,7 @@ int ghcli_lanes_drain(GHCLI_Client * client);
 
 typedef struct GHCLI_Link {
   GHCLI_Client * client;
+  GHCLI_Settings * set; ///< Held: what it was made with.
   GCU_Loop * loop;
   GNIO_PoolPlace * place;
   size_t refs;
@@ -99,6 +100,8 @@ typedef struct GHCLI_Link {
   GHCLI_Cause cause;
   const char * setting;
   GNIO_DialReport report;
+  uint64_t dialed_at; ///< When the dial was done.
+  uint64_t tls_ms;    ///< How long the handshake took after it.
   GHCLI_TlsReport tls; ///< With whom `url` says.
   GHCLI_ProxyReport proxy; ///< What failed there, but for the next two;
   GHTTP_Headers * proxy_fields;
@@ -131,7 +134,7 @@ typedef struct GHCLI_Link {
 
 /** Begin a connection for @p place. Another result than ::GNIO_OK: nothing was begun,
  *  and the place's data says why if there is any. */
-GNIO_Result ghcli_link_open(GHCLI_Client * client, GCU_Loop * loop,
+GNIO_Result ghcli_link_open(GHCLI_Settings * settings, GCU_Loop * loop,
     GNIO_PoolPlace * place, const GHCLI_Route * route);
 
 /** The server asked to renegotiate, which `tls` has refused. HTTP/2 does not go on after it
@@ -144,7 +147,7 @@ const GHCLI_Url * ghcli_link_target(const GHCLI_Route * route);
 /** Fill in what tells its connections from others with the same target: the proxies on
  *  the way, the TLS endpoint, and the name to check the certificate against. All is borrowed
  *  from the client and the route. Returns the endpoint's number, for its sessions. */
-size_t ghcli_link_options(const GHCLI_Client * client, const GHCLI_Route * route,
+size_t ghcli_link_options(const GHCLI_Settings * settings, const GHCLI_Route * route,
     GNIO_DialOptions * options);
 
 /** Room for an IPv6 address in brackets. */

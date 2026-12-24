@@ -274,7 +274,7 @@ TESTFLAGS := `PKG_CONFIG_PATH=$(PKG_CONFIG_LOOKUP_PATH) pkg-config --libs --cfla
 #
 # coverage clears this: --coverage links the gcov runtime, whose mangle_path
 # check-symbols is right to reject in a shipping library.
-TEST_GATES ?= check-specs check-symbols check-aliasing check-stamps check-edges check-harden examples check-sanitizer-build \
+TEST_GATES ?= check-specs check-symbols check-aliasing check-stamps check-edges check-harden check-counters examples check-sanitizer-build \
 	fuzz-replay check-fuzz-ub check-defects-selftest check-defects
 # Gates of that list to leave out of one run (SKIP_GATES=check-defects).
 SKIP_GATES ?=
@@ -393,7 +393,7 @@ $(APP_DIR)/examples/%$(EXE_EXTENSION): examples/%.c $(APP_DIR)/$(STATIC_TARGET) 
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(INCLUDE) -o $@ $< $(LDFLAGS) $(SELF_LIBRARY) $(DEP_LIBS)
 
-.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-harden check-specs
+.PHONY: clean cloc docs docs-pdf examples coverage check-symbols check-stamps check-aliasing check-edges check-harden check-counters check-specs
 .PHONY: libver-gen cookie-jar check-cookies cache-proxy check-cache interop-ask interop-build check-interop check-autobahn check-autobahn-full
 .PHONY: all install test test-quiet test-asan test-valgrind test-valgrind-quiet test-watch uninstall watch check-sanitizer-build
 .PHONY: all-debug install-debug test-debug test-valgrind-debug test-watch-debug uninstall-debug watch-debug
@@ -452,6 +452,9 @@ check-aliasing: ## Fail if -Wstrict-aliasing is not armed at level 1
 
 check-stamps: ## Fail if a compile rule names no flags stamp, or a stamp omits a variable
 	@python3 tools/check-stamps.py
+
+check-counters: ## Fail if a number the client counts has no exact test, no control or no row in the manual
+	@python3 tools/check-counters.py
 
 check-edges: $(APP_DIR)/$(TARGET) ## Fail on an #include or NEEDED edge outside EDGES_ALLOWED
 	@tools/check-edges.sh --allowed '$(EDGES_ALLOWED)' --self $(PROJECT) --includes .

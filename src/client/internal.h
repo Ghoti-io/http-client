@@ -42,6 +42,8 @@
 #include <ghoti.io/net/dial.h>
 #include <ghoti.io/net/pool.h>
 
+#include <ghoti.io/http-client/observe.h>
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -67,49 +69,97 @@ typedef struct GHCLI_Way GHCLI_Way;
 /** A turn at opening a WebSocket (turn.h). */
 typedef struct GHCLI_Turn GHCLI_Turn;
 
-struct GHCLI_Client {
-  const GHCLI_Allocator * base;  ///< Where the client itself is.
-  GNIO_Budget * budget;
-  const GHCLI_Allocator * alloc; ///< The budget's: for everything else.
+/**
+ * What can be changed while a client runs (settings.c). A request and a connection hold the
+ * one that was the client's when they were made, so what is under way keeps what it began
+ * with. Nothing in one changes after it is made, but `ways`.
+ */
+typedef struct GHCLI_Settings {
+  struct GHCLI_Client * client;
+  struct GHCLI_Settings * next; ///< Among those replaced; under the client's lock.
+  GCU_Atomic_Size refs;         ///< Of requests, lanes and connections.
+  GCU_Atomic_Int is_replaced;   ///< The client has others since.
   GHCLI_Limits limits;
   GHCLI_Timeouts timeouts;
-  GNIO_AddressRule rule;
-  int ruled;                     ///< `rule` applies.
-  GHCLI_AllowFn allow;
-  void * allow_user;
-  char * user_agent;             ///< From `alloc`; empty for none.
-  GNIO_Dialer * dialer;          ///< NULL once it is being destroyed.
-  GHCLI_Tls * tls;               ///< NULL without TLS.
-  GCU_Atomic_Size request_count; ///< Requests not yet freed.
-  GCU_Atomic_Size connections;   ///< Links and lanes not yet freed.
   GHCLI_RetryPolicy retry;
   GHCLI_RedirectPolicy redirect;
-  GHCLI_Credentials * credentials;
-  GHCLI_Cache * cache;           ///< NULL for none.
-  /** What keeps its responses apart from those of others; 0 for nothing. */
-  uint64_t cache_partition;
-  struct GHCLI_Request * checks; ///< Those of the cache under way (cached.c); under `lock`.
-  GHCLI_Cookies * cookies;       ///< NULL for none.
-  GHCLI_Hsts * hsts;             ///< NULL for none.
-  GHCLI_Url ** cleartext;        ///< Origins that secrets go to without TLS.
-  size_t cleartext_count;
-  gcomp_registry_t * codings;    ///< Only read once there is a client.
-  GNIO_PoolTotal * total;        ///< What the lanes' pools share.
-  GCU_MUTEX_T lock;
-  GHCLI_Lane * lanes;            ///< Under the lock.
-  GHCLI_RetryBudget retries;     ///< Under the lock.
   GHCLI_Protocol protocol;
-  GHCLI_OldOrigin * old_origins; ///< The newest first; under the lock.
-  size_t old_origin_count;
+  GNIO_AddressRule rule;
+  int ruled; ///< `rule` applies.
+  GHCLI_AllowFn allow;
+  void * allow_user;
+  char * user_agent;    ///< From the client's `alloc`; empty for none.
+  GNIO_Dialer * dialer;
+  GHCLI_Tls * tls;      ///< NULL without TLS.
+  GHCLI_Tls * proxy_tls; ///< NULL when `tls` is for proxies too.
+  GHCLI_Url ** cleartext; ///< Origins that secrets go to without TLS.
+  size_t cleartext_count;
   GHCLI_ProxyChain * proxy;
   GHCLI_ChooseProxyFn choose_proxy;
   void * choose_proxy_user;
   int proxy_past_rule;
-  GHCLI_Tls * proxy_tls;         ///< NULL when `tls` is for proxies too.
-  GHCLI_Way * ways;              ///< Under the lock.
+  GHCLI_Way * ways; ///< Under the client's lock.
   size_t way_count;
+  /** What keeps its cached responses apart from those of others; 0 for nothing. */
+  uint64_t cache_partition;
+} GHCLI_Settings;
+
+struct GHCLI_Client {
+  const GHCLI_Allocator * base;  ///< Where the client itself is.
+  GNIO_Budget * budget;
+  const GHCLI_Allocator * alloc; ///< The budget's: for everything else.
+  // As it was made with, and never changed.
+  const GNIO_Resolver * resolver;
+  size_t max_memory;
+  uint64_t max_connections;
+  uint64_t max_waiting;
+  GHCLI_Hsts * given_hsts; ///< The application's; NULL for none of its own.
+  int without_hsts;
+  GCU_Atomic_Size request_count; ///< Requests not yet freed.
+  GCU_Atomic_Size connections;   ///< Links and lanes not yet freed.
+  GHCLI_Credentials * credentials;
+  GHCLI_Cache * cache;           ///< NULL for none.
+  GHCLI_Cookies * cookies;       ///< NULL for none.
+  GHCLI_Hsts * hsts;             ///< NULL for none.
+  gcomp_registry_t * codings;    ///< Only read once there is a client.
+  GNIO_PoolTotal * total;        ///< What the lanes' pools share.
+  GCU_MUTEX_T lock;
+  GHCLI_Settings * now;          ///< Under the lock.
+  GHCLI_Settings * replaced;     ///< Those there were, until nothing uses them; so.
+  struct GHCLI_Request * live;   ///< Those a loop has taken up and not ended; under `lock`.
+  // Draining (drain.c), under `lock`.
+  int draining;
+  uint64_t drain_at; ///< When what is under way is canceled.
+  void (*drained)(void * user);
+  void * drained_user;
+  GHCLI_ClientStats stats;       ///< Under the lock; the pools' are kept apart.
+  struct GHCLI_Request * checks; ///< Those of the cache under way (cached.c); under `lock`.
+  GHCLI_Lane * lanes;            ///< Under the lock.
+  GHCLI_RetryBudget retries;     ///< Under the lock.
+  GHCLI_OldOrigin * old_origins; ///< The newest first; under the lock.
+  size_t old_origin_count;
   GHCLI_Turn * turns;            ///< Under the lock.
 };
+
+/** The client's settings, held once more for the caller. */
+GHCLI_Settings * ghcli_settings_take(GHCLI_Client * client);
+/** Hold them once more. */
+GHCLI_Settings * ghcli_settings_ref(GHCLI_Settings * settings);
+/** Let go of them; NULL does nothing. Nothing is freed here: that is ghcli_settings_reap(). */
+void ghcli_settings_release(GHCLI_Settings * settings);
+/** Make the first settings of @p client from @p config. On a failure there are none. */
+GHCLI_Result ghcli_settings_first(
+    GHCLI_Client * client, const GHCLI_ClientConfig * config, const char ** why);
+/** Whether a client could be made or changed with @p config, as far as it alone says. */
+GHCLI_Result ghcli_settings_check(const GHCLI_ClientConfig * config, const char ** why);
+/** Free the replaced ones that nothing uses, as far as they can be. 1 when none is left. */
+int ghcli_settings_reap(GHCLI_Client * client);
+/** Free the client's own, and every replaced one. 0 when one cannot be yet. */
+int ghcli_settings_clear(GHCLI_Client * client);
+/** Add what the pools of the client's loops count to @p stats; `lock` is held. */
+void ghcli_lanes_stats(const GHCLI_Client * client, GHCLI_ClientStats * stats);
+/** Ask the lanes of replaced settings to close what nobody uses. */
+void ghcli_lanes_close_old(GHCLI_Client * client);
 
 /** The clock every engine and time limit is on. */
 uint64_t ghcli_now_ms(void);
@@ -142,6 +192,8 @@ typedef struct GHCLI_TunnelUse {
   void (*over)(void * user, GHCLI_Result result, GHCLI_Cause cause, const char * setting);
   /** The time given to ghcli_request_alarm() has come. */
   void (*alarm)(void * user);
+  /** The client is being drained: what is open is to be closed. */
+  void (*going)(void * user);
 } GHCLI_TunnelUse;
 
 /**

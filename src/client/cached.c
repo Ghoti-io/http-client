@@ -179,10 +179,10 @@ static int collect(GHCLI_Cached * c) {
       }
     }
   }
-  if (client->cache_partition != 0) {
+  if (r->set->cache_partition != 0) {
     char number[24];
     (void)snprintf(
-        number, sizeof number, "%llu", (unsigned long long)client->cache_partition);
+        number, sizeof number, "%llu", (unsigned long long)r->set->cache_partition);
     if (!add_text(a, c->sent, PARTITION, number)) {
       return 0;
     }
@@ -360,7 +360,7 @@ void ghcli_cached_step(GHCLI_Request * r) {
     c->more = 1;
     return;
   }
-  const size_t most = (size_t)r->client->limits.max_stream_buffered_bytes;
+  const size_t most = (size_t)r->set->limits.max_stream_buffered_bytes;
   c->stepping = 1;
   do {
     c->more = 0;

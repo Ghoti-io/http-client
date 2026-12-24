@@ -129,6 +129,15 @@ typedef struct GHCLI_TlsSettings {
    */
   GTLS_RevocationMode revocation;
   /**
+   * Certificates, in DER, that sign revocation lists for a certificate authority and are
+   * not on a server's path (::GTLS_ContextConfig.revocation_crl_issuers, which says when
+   * one is believed). Only ones the application chose, never ones a server sent. Borrowed
+   * until the client is created or configured, which copy them.
+   */
+  const void * const * revocation_crl_issuers;
+  const size_t * revocation_crl_issuer_lens; ///< The length of each.
+  size_t revocation_crl_issuer_count;        ///< How many; 0, with two NULLs, for none.
+  /**
    * Nonzero fetches what is missing, by OCSP and CRL from where the certificates say,
    * while the handshake waits. Off by default: it tells a third party which sites are
    * visited, and takes time. The answers are kept for the next connection.

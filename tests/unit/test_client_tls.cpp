@@ -58,9 +58,9 @@ struct Site {
 
 /** The number of the identity it chooses, from 1; 0 for none. */
 size_t chosen(const Client & c, const Url & u) {
-  const size_t any = ghcli_tls_choose(c.c->tls, u.u, GHCLI_PROTOCOL_ANY);
-  EXPECT_EQ(ghcli_tls_choose(c.c->tls, u.u, GHCLI_PROTOCOL_HTTP1), any + 1);
-  EXPECT_EQ(ghcli_tls_choose(c.c->tls, u.u, GHCLI_PROTOCOL_HTTP2), any + 2);
+  const size_t any = ghcli_tls_choose(c.c->now->tls, u.u, GHCLI_PROTOCOL_ANY);
+  EXPECT_EQ(ghcli_tls_choose(c.c->now->tls, u.u, GHCLI_PROTOCOL_HTTP1), any + 1);
+  EXPECT_EQ(ghcli_tls_choose(c.c->now->tls, u.u, GHCLI_PROTOCOL_HTTP2), any + 2);
   return any / 3;
 }
 
@@ -571,7 +571,7 @@ TEST(ClientSessions, AreKeptByOriginAndIdentity) {
   GHCLI_ClientConfig cfg = trusting();
   cfg.resolver = &names.r;
   Client c(site.loop, cfg);
-  GHCLI_Sessions * all = ghcli_tls_sessions(c.c->tls);
+  GHCLI_Sessions * all = ghcli_tls_sessions(c.c->now->tls);
   ASSERT_NE(all, nullptr);
   Told t;
   site.visit(c, t, "a.server.test");
@@ -606,7 +606,7 @@ TEST(ClientSessions, AreBoundedTheOldestGoingFirst) {
   cfg.resolver = &names.r;
   cfg.tls.max_sessions = 3;
   Client c(site.loop, cfg);
-  GHCLI_Sessions * all = ghcli_tls_sessions(c.c->tls);
+  GHCLI_Sessions * all = ghcli_tls_sessions(c.c->now->tls);
   const std::string port = std::to_string(site.server.port);
   // Three handshakes at once, so that none resumes another: two are kept. Only HTTP/1.1
   // is offered, as the later ones would otherwise wait to share the first's connection.
@@ -655,7 +655,7 @@ TEST(ClientSessions, OfAnOriginWhoseTlsFailsAreForgotten) {
       ASSERT_TRUE(one.finish(site.loop));
     }
   }
-  GHCLI_Sessions * all = ghcli_tls_sessions(c.c->tls);
+  GHCLI_Sessions * all = ghcli_tls_sessions(c.c->now->tls);
   ASSERT_EQ(ghcli_sessions_count(all), 2u);
   // The server now is another, which knows nothing of them.
   Pair other("other");
@@ -708,6 +708,32 @@ TEST(ClientRevocation, ARevokedCertificateIsRefused) {
   w.site.visit(c, t);
   EXPECT_EQ(t.why(), "cert-revoked securing 0 -") << "[check: revocation-fetched]";
   EXPECT_EQ(w.lists.peers.size(), 1u);
+}
+
+// The signers of revocation lists that the application knows of go to `tls`, which reads
+// them when the client is made.
+TEST(ClientRevocation, CrlIssuersAreHandedOn) {
+  Loop loop;
+  const std::string good = file("root.der");
+  const std::string bad = "not a certificate";
+  for (const std::string * der : {&good, &bad}) {
+    const void * list[] = {der->data()};
+    const size_t lens[] = {der->size()};
+    GHCLI_ClientConfig config = trusting();
+    config.tls.revocation_crl_issuers = list;
+    config.tls.revocation_crl_issuer_lens = lens;
+    config.tls.revocation_crl_issuer_count = 1;
+    GHCLI_Client * c = nullptr;
+    const GHCLI_Result made = ghcli_client_create(&config, &c, nullptr);
+    if (der == &good) {
+      EXPECT_EQ(made, GHCLI_OK);
+    } else {
+      EXPECT_NE(made, GHCLI_OK) << "[check: crl-issuers]";
+    }
+    if (c != nullptr) {
+      EXPECT_EQ(ghcli_client_destroy(c), GHCLI_OK);
+    }
+  }
 }
 
 TEST(ClientRevocation, NothingIsFetchedUnlessAsked) {

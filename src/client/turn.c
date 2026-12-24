@@ -48,7 +48,7 @@ int ghcli_turn_take(GHCLI_Client * c, GHCLI_Turn * t, const char * place) {
       at = &(*at)->next;
       count++;
     }
-    if (count < c->limits.max_waiting) {
+    if (count < c->max_waiting) {
       (void)strcpy(t->place, place);
       t->next = NULL;
       t->listed = 1;

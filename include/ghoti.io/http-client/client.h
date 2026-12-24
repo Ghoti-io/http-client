@@ -148,6 +148,52 @@ GHCLI_API GHCLI_Result ghcli_client_create(const GHCLI_ClientConfig * config,
     GHCLI_Client ** out_client, const char ** out_problem);
 
 /**
+ * @brief Give a client that is running other settings. From any thread.
+ *
+ * Checked whole, and applied whole or not at all. Requests created afterwards go by the new
+ * ones; one that was created before keeps what it was created with, retries and redirects
+ * included, and so does its connection. A new request takes no connection that the old
+ * settings made, and those are closed as they fall idle. TLS sessions are not carried over.
+ *
+ * What a client is made with and keeps cannot differ from what it was created with:
+ * `allocator`, `resolver`, `credentials`, `cache`, `cookies`, `hsts`, `without_hsts`, and the
+ * limits `max_memory_bytes`, `max_connections` and `max_waiting`. So the configuration to
+ * give is the one it was created with, changed.
+ *
+ * @param client The client.
+ * @param config All of its settings; what it points at is copied or borrowed as
+ *               ghcli_client_create() does.
+ * @param out_problem As for ghcli_client_create().
+ * @return ::GHCLI_OK; what ghcli_client_create() returns for the same fault; or
+ *         ::GHCLI_ERR_REFUSED for a client that is being drained.
+ */
+GHCLI_API GHCLI_Result ghcli_client_configure(GHCLI_Client * client,
+    const GHCLI_ClientConfig * config, const char ** out_problem);
+
+/**
+ * @brief Finish what the client is doing, and take nothing more on. From any thread.
+ *
+ * A request that waits, for a connection, a turn or the delay before it is sent again, ends at
+ * once, and so does every one that a loop takes up afterwards: each with ::GHCLI_ERR_REFUSED
+ * and ::GHCLI_CAUSE_DRAINING. One that has been sent goes on for up to @p within_ms, and is
+ * then canceled with the same cause. A WebSocket is closed with 1001 (RFC 6455 section
+ * 7.4.1). When the last request is over, the connections are closed, HTTP/2 ones with
+ * GOAWAY (RFC 9113 section 6.8), and @p done is called, once. The client can then be
+ * destroyed; it is not usable for anything else.
+ *
+ * @param client The client.
+ * @param within_ms How long what has been sent may take; 0 cancels it.
+ * @param done Called on the loop thread of the request that ended last, after its `on_end`;
+ *             from inside this call when no request is under way. NULL for none. Do not
+ *             destroy the client from inside it.
+ * @param user Given to @p done.
+ * @return ::GHCLI_OK; ::GHCLI_ERR_INVALID for no client; ::GHCLI_ERR_REFUSED when it is
+ *         being drained already.
+ */
+GHCLI_API GHCLI_Result ghcli_client_drain(GHCLI_Client * client, uint64_t within_ms,
+    void (*done)(void * user), void * user);
+
+/**
  * @brief Destroy a client that nothing uses any more.
  *
  * Release every request first. This then lets the connections go that were kept, each

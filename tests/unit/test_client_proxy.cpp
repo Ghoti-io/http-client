@@ -704,7 +704,7 @@ TEST(ClientProxies, MoreChainsThanAreRemembered) {
     now = chains[static_cast<size_t>(i) % chains.size()]->c;
     ASSERT_EQ(Ran(c, "http://a.example/").sum(), "200 hello") << i;
   }
-  EXPECT_LE(c.c->way_count, 64u) << "[check: proxy-ways-bound]";
+  EXPECT_LE(c.c->now->way_count, 64u) << "[check: proxy-ways-bound]";
 }
 
 // ---- Rules ------------------------------------------------------------------------------

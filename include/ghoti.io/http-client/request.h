@@ -153,7 +153,8 @@ typedef enum GHCLI_CacheOutcome {
   GHCLI_CACHE_HIT,        ///< It was stored and fresh.
   GHCLI_CACHE_STALE,      ///< It was stored and no longer fresh.
   GHCLI_CACHE_VALIDATED,  ///< It was stored, and the server said that it still holds.
-  GHCLI_CACHE_UNAVAILABLE ///< `only-if-cached` and nothing stored: the 504 was made here.
+  GHCLI_CACHE_UNAVAILABLE, ///< `only-if-cached` and nothing stored: the 504 was made here.
+  GHCLI_CACHE_OUTCOME_COUNT ///< Number of outcomes; not itself one.
 } GHCLI_CacheOutcome;
 
 // ---- How it ends -------------------------------------------------------------------
@@ -196,6 +197,7 @@ typedef enum GHCLI_Cause {
   GHCLI_CAUSE_CANCELED, ///< Canceled by the application.
   GHCLI_CAUSE_MEMORY,   ///< An allocation failed.
   GHCLI_CAUSE_INTERNAL, ///< A defect of this library.
+  GHCLI_CAUSE_DRAINING, ///< The client is being drained; client.h.
   GHCLI_CAUSE_COUNT     ///< Number of causes; not itself one.
 } GHCLI_Cause;
 
@@ -248,6 +250,47 @@ typedef struct GHCLI_ProxyReport {
 } GHCLI_ProxyReport;
 
 /** @brief The end of a request. */
+/**
+ * @brief When the steps of a request happened, in milliseconds.
+ *
+ * `queued_ms`, `first_byte_ms` and `total_ms` count from when the loop first took the request
+ * up, over all it did since. The others are of one connection, and 0 when the request used one
+ * that was open.
+ */
+typedef struct GHCLI_Timing {
+  uint64_t queued_ms;     ///< Until it last had a connection, or was given up waiting for one.
+  uint64_t dial_ms;       ///< Looking the name up and connecting, proxies included.
+  uint64_t tls_ms;        ///< Then the TLS handshake.
+  uint64_t first_byte_ms; ///< Until the first head of the last response came; 0 for none.
+  uint64_t total_ms;      ///< Until now.
+} GHCLI_Timing;
+
+/**
+ * @brief One time a request was sent, or failed to be.
+ *
+ * A request that is sent again, for a failure, a status, a challenge or a redirect, has one
+ * of these for each.
+ */
+typedef struct GHCLI_Attempt {
+  uint32_t number;      ///< Which time it was sent, from 1; 0 for one that never was.
+  GHCLI_Cause cause;    ///< Why it ended; ::GHCLI_CAUSE_NONE for a whole response.
+  GHCLI_Processed processed; ///< Whether a server may have acted on it.
+  int status;           ///< The status that came; 0 for none.
+  int reused;           ///< On a connection that had been used before.
+  GHCLI_Timing timing;
+} GHCLI_Attempt;
+
+/**
+ * @brief The trace that a request is part of, for the fields of W3C Trace Context.
+ *
+ * NULL in both is none. What they point at is read before the next thing that the request is
+ * told, or its end, and copied; a string literal or storage of `user` will do.
+ */
+typedef struct GHCLI_Trace {
+  const char * parent; ///< The `traceparent` field's value.
+  const char * state;  ///< The `tracestate` field's value.
+} GHCLI_Trace;
+
 typedef struct GHCLI_End {
   GHCLI_Result result; ///< ::GHCLI_OK only for a whole response.
   GHCLI_Cause cause;   ///< Why not.
@@ -272,6 +315,10 @@ typedef struct GHCLI_End {
   GHCLI_ProxyReport proxy; ///< Of the proxies (proxy.h).
   GHCLI_CacheOutcome cache; ///< Of the last place it went to.
   uint64_t age; ///< For a stored response, how old it was, in seconds.
+  GHCLI_Timing timing; ///< Of all of it, the connection of the last attempt.
+  uint64_t content_sent;     ///< Octets of request content that were taken, all attempts.
+  uint64_t content_received; ///< Octets of response content as they came.
+  uint64_t content_told;     ///< Octets of it given to the application, decoded.
 } GHCLI_End;
 
 // ---- The callbacks -----------------------------------------------------------------
@@ -326,6 +373,16 @@ typedef struct GHCLI_RequestHandler {
       const GHCLI_Challenged * challenged, GHCLI_Credential * out);
   /** The end, and the last call. The request may be released here. */
   void (*on_end)(void * user, GHCLI_Request * request, const GHCLI_End * end);
+  /** Each time the request was sent, or could not be, once that is over; before whatever
+   *  follows from it. NULL for no report. */
+  void (*on_attempt)(
+      void * user, GHCLI_Request * request, const GHCLI_Attempt * attempt);
+  /** The request is about to be sent, for the @p number th time: what trace it is in. A
+   *  `traceparent` or `tracestate` among the request's own fields is left as it is. A value
+   *  that is not a field value ends the request with ::GHCLI_ERR_INVALID, `setting`
+   *  "on_sending". NULL for no trace. */
+  void (*on_sending)(void * user, GHCLI_Request * request, uint32_t number,
+      GHCLI_Trace * trace);
 } GHCLI_RequestHandler;
 
 /**
