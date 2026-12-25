@@ -88,13 +88,16 @@ static void fail(const char * what) {
 }
 
 static GCERT_TrustStore * trust(const char * path) {
-  static unsigned char der[8192];
+  static unsigned char der[65536];
   FILE * f = fopen(path, "rb");
   if (f == NULL) {
     fail("cannot read the certificate");
   }
   const size_t n = fread(der, 1, sizeof der, f);
   (void)fclose(f);
+  if (n == sizeof der) {
+    fail("the certificate file is too large");
+  }
   GCERT_TrustStore * roots = NULL;
   if (gcert_trust_new(NULL, NULL, &roots) != GCERT_OK ||
       gcert_trust_add_der(roots, der, n) != GCERT_OK) {

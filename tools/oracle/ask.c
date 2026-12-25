@@ -310,9 +310,10 @@ static void ws_on_end(void * user, GHCLI_WebSocket * ws, const GHCLI_WsEnd * end
   a->done = 1;
 }
 
-// The whole of a small file; the memory goes with the process.
+// The whole of a small file; the memory goes with the process. A file that fills
+// the space may have been cut short, so it reads as no file.
 static size_t slurp(const char * path, void ** out) {
-  static unsigned char all[4][8192];
+  static unsigned char all[4][65536];
   static size_t used;
   FILE * f = used < 4 ? fopen(path, "rb") : NULL;
   if (f == NULL) {
@@ -321,7 +322,7 @@ static size_t slurp(const char * path, void ** out) {
   *out = all[used];
   const size_t n = fread(all[used++], 1, sizeof all[0], f);
   (void)fclose(f);
-  return n;
+  return n < sizeof all[0] ? n : 0;
 }
 
 // What of TLS the options said. Returns 0 for a file that is not what it should be.
