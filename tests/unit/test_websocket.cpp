@@ -616,12 +616,16 @@ TEST(WebSocket, PausingMakesTheServerWait) {
     all += text(std::string(10000, 'm'));
   }
   q.line().write(all);
-  // Until no more of it moves: what the system holds is not ours to bound.
-  size_t left = 0;
-  do {
-    left = q.line().peer->pending.size();
+  // Until no more of it moves: what the system holds is not ours to bound. One
+  // quiet moment is not that: with large socket buffers a slow reader goes
+  // seconds between two writes, so it has to stay quiet.
+  size_t left = q.line().peer->pending.size();
+  for (int quiet = 0; quiet < 30;) {
     q.loop.run_for(100);
-  } while (q.line().peer->pending.size() != left);
+    const size_t now = q.line().peer->pending.size();
+    quiet = now == left ? quiet + 1 : 0;
+    left = now;
+  }
   EXPECT_NE(left, 0u) << "[check: ws-pause-stops-reading]";
   EXPECT_TRUE(q.t.got.empty());
   ghcli_ws_resume(q.t.ws);
